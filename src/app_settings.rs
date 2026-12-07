@@ -576,18 +576,17 @@ impl KeyboardModelChoice {
             model: self.model,
             language: self.language.clone(),
         };
+        if self.model == crate::transcription::models::TranscriptionModelId::AppleSpeech {
+            let model = crate::transcription::models::definition(self.model);
+            return Err(eyre!("{} can't be switched to by input source", model.name));
+        }
         // An import stays mapped while it is missing or off, like the
         // saved selection; switching to it then runs the default model.
         if self.model.is_labs_gated() {
             return crate::transcription::models::validate_saved(&selection);
         }
-        let model = crate::transcription::models::validate(&selection)?;
-        match model.runtime {
-            crate::transcription::models::ModelRuntime::Gguf(_) => Ok(()),
-            crate::transcription::models::ModelRuntime::AppleSpeech => {
-                Err(eyre!("{} can't be switched to by input source", model.name))
-            }
-        }
+        crate::transcription::models::validate(&selection)?;
+        Ok(())
     }
 }
 

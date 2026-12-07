@@ -125,6 +125,20 @@ pub(crate) fn planned(settings: &AppSettings) -> Result<Option<Plan>, SwitchErro
     if to == settings.transcription {
         return Ok(None);
     }
+    let other = KeyboardModelChoice {
+        model: settings.transcription.model,
+        language: settings.transcription.language.clone(),
+    };
+    // The model that runs now becomes the way back. Apple Speech can't be
+    // saved as the other choice, so the next press would be one-way: refuse
+    // before anything is prepared.
+    other.validate().map_err(|_| {
+        SwitchError::CurrentNotSwappable(
+            models::definition(settings.transcription.model)
+                .name
+                .to_string(),
+        )
+    })?;
     // The way back must be the model that runs now, not a fallback that
     // would quietly change it: a missing import on the way back refuses the
     // switch instead.
@@ -136,16 +150,6 @@ pub(crate) fn planned(settings: &AppSettings) -> Result<Option<Plan>, SwitchErro
                 .to_string(),
         ));
     }
-    let other = KeyboardModelChoice {
-        model: current.model,
-        language: current.language,
-    };
-    // The model that runs now becomes the way back. Apple Speech can't be
-    // saved as the other choice, so the next press would be one-way: refuse
-    // before anything is prepared.
-    other.validate().map_err(|_| {
-        SwitchError::CurrentNotSwappable(models::definition(current.model).name.to_string())
-    })?;
     Ok(Some(Plan { to, other }))
 }
 

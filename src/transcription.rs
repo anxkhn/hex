@@ -330,7 +330,7 @@ impl WarmTranscriber {
                     drive(&mut ActiveStream::Gguf(stream))
                 }),
             (Some(Transcriber::AppleSpeech(model)), StreamPlan::AppleSpeech) => {
-                let mut stream = model
+                let stream = model
                     .begin_stream()
                     .map_err(|error| transcribe_cpp::Error::Backend(error.to_string()))?;
                 Ok(drive(&mut ActiveStream::AppleSpeech(stream)))

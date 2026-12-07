@@ -255,7 +255,7 @@ private actor AppleSpeechSession {
             let format = await SpeechAnalyzer.bestAvailableAudioFormat(
                 compatibleWith: [transcriber]
             ) ?? sourceAudioFormat
-            let analyzer = makeAnalyzer(transcriber, vocabulary: [])
+            let analyzer = makeAnalyzer(transcriber)
             try await analyzer.prepareToAnalyze(in: format)
             prepared = (transcriber, analyzer, format)
         } catch {
@@ -303,16 +303,18 @@ private actor AppleSpeechSession {
         let transcriber: SpeechTranscriber
         let analyzer: SpeechAnalyzer
         let targetFormat: AVAudioFormat
-        if vocabulary.isEmpty, let prepared {
+        if let prepared {
             (transcriber, analyzer, targetFormat) = prepared
             self.prepared = nil
         } else {
-            self.prepared = nil
             transcriber = SpeechTranscriber(locale: locale, preset: .transcription)
             targetFormat = await SpeechAnalyzer.bestAvailableAudioFormat(
                 compatibleWith: [transcriber]
             ) ?? sourceAudioFormat
-            analyzer = makeAnalyzer(transcriber, vocabulary: vocabulary)
+            analyzer = makeAnalyzer(transcriber)
+        }
+        if !vocabulary.isEmpty {
+            try await analyzer.setContext(makeAnalysisContext(vocabulary))
         }
 
         let converter = AppleSpeechAudioConverter(targetFormat: targetFormat)
@@ -394,17 +396,13 @@ private actor AppleSpeechSession {
         return BridgeTranscript(text: finalText, segments: segments)
     }
 
-    private func makeAnalyzer(
-        _ transcriber: SpeechTranscriber,
-        vocabulary: [String]
-    ) -> SpeechAnalyzer {
+    private func makeAnalyzer(_ transcriber: SpeechTranscriber) -> SpeechAnalyzer {
         SpeechAnalyzer(
             modules: [transcriber],
             options: SpeechAnalyzer.Options(
                 priority: .userInitiated,
                 modelRetention: .processLifetime
-            ),
-            analysisContext: makeAnalysisContext(vocabulary)
+            )
         )
     }
 }
@@ -680,6 +678,11 @@ public func hexAppleSpeechReady(_ identifier: UnsafePointer<CChar>?) -> Int32 {
         guard let supported = await SpeechTranscriber.supportedLocale(
             equivalentTo: requested
         ) else { return false }
+        let target = supported.identifier(.bcp47)
+        let installed = await SpeechTranscriber.installedLocales
+        if installed.contains(where: { $0.identifier(.bcp47) == target }) {
+            return true
+        }
         let transcriber = SpeechTranscriber(locale: supported, preset: .transcription)
         return await AssetInventory.status(forModules: [transcriber]) == .installed
     }

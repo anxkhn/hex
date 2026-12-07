@@ -219,6 +219,9 @@ private actor AppleSpeechAssetReservations {
             if case .releasing(let generation, _) = states[key],
                generation == currentGeneration {
                 states[key] = nil
+                if states.isEmpty {
+                    await SpeechModels.endRetention()
+                }
             }
         }
     }
@@ -597,8 +600,15 @@ private final class AppleSpeechLiveStream: @unchecked Sendable {
             throw earlyError
         }
         let (analyzer, results) = try await setupTask.value
-        try await analyzer.finalizeAndFinishThroughEndOfInput()
-        await results.value
+        do {
+            try await analyzer.finalizeAndFinishThroughEndOfInput()
+            await results.value
+        } catch {
+            results.cancel()
+            await analyzer.cancelAndFinishNow()
+            lock.withLock { isFinished = true }
+            throw error
+        }
         return try lock.withLock {
             isFinished = true
             if let streamError {
@@ -710,7 +720,7 @@ private func blocking<Value: Sendable>(
 private let capabilityTimeout: TimeInterval = 5
 private let preparationTimeout: TimeInterval = 15 * 60
 private let transcriptionTimeout: TimeInterval = 2 * 60
-private let streamFinalizeTimeout: TimeInterval = 30
+private let streamFinalizeTimeout: TimeInterval = 5
 private let releaseTimeout: TimeInterval = 5
 
 private func locale(_ identifier: UnsafePointer<CChar>?) -> Locale? {

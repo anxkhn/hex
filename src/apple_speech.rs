@@ -56,6 +56,7 @@ pub struct AppleSpeech {
 
 pub struct AppleSpeechStream<'a> {
     stream: *mut c_void,
+    cancel: transcribe_cpp::CancelToken,
     finalized: Option<Transcript>,
     _session: PhantomData<&'a mut AppleSpeech>,
 }
@@ -135,7 +136,10 @@ impl AppleSpeech {
         std::env::var("HEX_STREAMING").as_deref() != Ok("0")
     }
 
-    pub fn begin_stream(&mut self) -> Result<AppleSpeechStream<'_>> {
+    pub fn begin_stream(
+        &mut self,
+        cancel: transcribe_cpp::CancelToken,
+    ) -> Result<AppleSpeechStream<'_>> {
         let vocabulary = vocabulary_json();
         let vocab_ptr = vocabulary.as_ref().map_or(ptr::null(), |raw| raw.as_ptr());
         let mut error = ptr::null_mut();
@@ -145,6 +149,7 @@ impl AppleSpeech {
         }
         Ok(AppleSpeechStream {
             stream,
+            cancel,
             finalized: None,
             _session: PhantomData,
         })
@@ -175,6 +180,9 @@ impl AppleSpeech {
 
 impl AppleSpeechStream<'_> {
     pub fn feed(&mut self, samples: &[f32]) -> std::result::Result<(), String> {
+        if self.cancel.is_cancelled() {
+            return Err("Apple Speech live stream was cancelled".into());
+        }
         if samples.is_empty() {
             return Ok(());
         }
@@ -206,6 +214,9 @@ impl AppleSpeechStream<'_> {
     }
 
     pub fn finalize(&mut self) -> std::result::Result<Transcript, String> {
+        if self.cancel.is_cancelled() {
+            return Err("Apple Speech live stream was cancelled".into());
+        }
         let mut error = ptr::null_mut();
         let json = unsafe { hex_apple_speech_stream_finalize(self.stream, &mut error) };
         if json.is_null() {

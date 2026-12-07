@@ -331,7 +331,7 @@ impl WarmTranscriber {
                 }),
             (Some(Transcriber::AppleSpeech(model)), StreamPlan::AppleSpeech) => {
                 let stream = model
-                    .begin_stream()
+                    .begin_stream(cancel.clone())
                     .map_err(|error| transcribe_cpp::Error::Backend(error.to_string()))?;
                 Ok(drive(&mut ActiveStream::AppleSpeech(stream)))
             }

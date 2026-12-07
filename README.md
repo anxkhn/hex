@@ -5,6 +5,44 @@
 Hex is local voice dictation for Mac, Windows and Linux. Hold a key, speak, and
 it pastes.
 
+## Apple Speech live streaming (this fork)
+
+This fork adds native macOS 26+ `SpeechAnalyzer` / `SpeechTranscriber` support
+behind **Labs › Apple Speech** (tracked upstream in
+[anomalyco/hex#3570](https://github.com/anomalyco/hex/issues/3570)):
+
+- **Zero model download & low RAM:** Uses macOS's on-device speech assets
+  (0 MB download in Hex, ~13.5 MB process footprint, ~270 ms cold start, ANE/XPC
+  offload) instead of Parakeet's 731 MB download and ~925 MB combined RSS + Metal
+  mmap. Built for 8 GB M1/M2/M3 Macs and storage-constrained machines.
+- **Whole-clip by default, live HUD streaming on demand:** With
+  **Labs › Live text** off, Apple Speech decodes the whole clip on release (~100 ms
+  average) for full sentence context and lower WER. Turn **Labs › Live text** on
+  to stream live words next to the HUD as you speak (~1.15 s first partial,
+  ~125 ms finalize, lossless whole-clip fallback on error or `HEX_STREAMING=0`).
+- **Tradeoff vs Parakeet Unified English** (32 clips across 20 natural macOS
+  voices and 6 English accents on Apple M5): Parakeet is still much more accurate
+  on technical/developer jargon (2.62% vs 11.80% combined WER; 0.65% vs 6.45% on
+  everyday prose), so 16 GB+ Macs stay on Parakeet by default while `< 16 GB`
+  Macs recommend Apple Speech once the Lab is enabled.
+
+### Build and install on macOS 26+
+
+```sh
+git clone https://github.com/anxkhn/hex.git
+cd hex
+HEX_RELEASE_UNSIGNED=1 HEX_LOCAL_BUILD=1 ./scripts/install-app.sh
+```
+
+Then enable Apple Speech in **Labs › Apple Speech** (or via CLI):
+
+```sh
+/Applications/Hex.app/Contents/MacOS/hex labs on apple-speech
+/Applications/Hex.app/Contents/MacOS/hex model use apple_speech
+# Optional: stream live words next to the recording HUD while holding the key
+/Applications/Hex.app/Contents/MacOS/hex labs on live-text
+```
+
 ## How it works
 
 - hold the shortcut, speak, then let go

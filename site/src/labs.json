@@ -364,6 +364,17 @@
       "title": "Parakeet Ultra"
     },
     {
+      "added": "2026-12-07",
+      "group": "models",
+      "groupTitle": "Models",
+      "id": "apple-speech",
+      "oses": [
+        "macos"
+      ],
+      "summary": "Offer Apple Speech, macOS 26's on-device SpeechAnalyzer with live streaming, in the speech model list",
+      "title": "Apple Speech"
+    },
+    {
       "added": "2026-11-01",
       "group": "shortcuts",
       "groupTitle": "Shortcuts",

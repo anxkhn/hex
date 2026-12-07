@@ -313,6 +313,10 @@ pub fn parakeet_ultra() -> bool {
     feature_on(Feature::ParakeetUltra)
 }
 
+pub fn apple_speech() -> bool {
+    feature_on(Feature::AppleSpeech)
+}
+
 /// Labs › Dictation stats: History's summary of retained dictations, the
 /// daily rollup that outlives retention, and `hex history stats` (read as
 /// each entry is recorded, when the History pane reloads, and when the

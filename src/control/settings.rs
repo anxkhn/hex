@@ -415,6 +415,11 @@ pub fn apply(
                 return Err(invalid(name, why));
             }
         }
+        "labs.apple_speech" if !candidate.labs.apple_speech => {
+            if let Some(why) = crate::labs::Feature::AppleSpeech.off_refusal(settings) {
+                return Err(invalid(name, why));
+            }
+        }
         "show_dock_icon" => effects.push(Effect::DockIcon),
         "updates.channel" => effects.push(Effect::CheckForUpdates),
         _ => {}

@@ -73,6 +73,64 @@ impl StreamFeed for transcribe_cpp::Stream<'_> {
     }
 }
 
+#[cfg(target_os = "macos")]
+impl StreamFeed for crate::transcription::ActiveStream<'_, '_> {
+    fn feed(&mut self, samples: &[f32]) -> Result<(), String> {
+        match self {
+            Self::Gguf(stream) => StreamFeed::feed(*stream, samples),
+            Self::AppleSpeech(stream) => stream.feed(samples),
+        }
+    }
+
+    fn finalize(&mut self) -> Result<String, String> {
+        match self {
+            Self::Gguf(stream) => StreamFeed::finalize(*stream),
+            Self::AppleSpeech(stream) => {
+                let transcript = stream.finalize()?;
+                let text = crate::transcription::cjk_spacing::tidy(transcript.text.trim());
+                Ok(crate::transcription::subtitle_credits::strip(&text)
+                    .map_or(text, |(kept, _)| kept))
+            }
+        }
+    }
+
+    fn partial(&self) -> Partial {
+        match self {
+            Self::Gguf(stream) => StreamFeed::partial(*stream),
+            Self::AppleSpeech(stream) => {
+                crate::transcription::cjk_spacing::tidy_partial(stream.partial())
+            }
+        }
+    }
+
+    fn text_start_ms(&self) -> Option<u64> {
+        match self {
+            Self::Gguf(stream) => StreamFeed::text_start_ms(*stream),
+            Self::AppleSpeech(stream) => stream
+                .finalized()
+                .and_then(|transcript| transcript.segments.first())
+                .and_then(|segment| u64::try_from(segment.start_ms).ok()),
+        }
+    }
+
+    fn text_end_ms(&self) -> Option<u64> {
+        match self {
+            Self::Gguf(stream) => StreamFeed::text_end_ms(*stream),
+            Self::AppleSpeech(stream) => stream
+                .finalized()
+                .and_then(|transcript| transcript.segments.last())
+                .and_then(|segment| u64::try_from(segment.end_ms).ok()),
+        }
+    }
+
+    fn language_tags(&self) -> Vec<String> {
+        match self {
+            Self::Gguf(stream) => StreamFeed::language_tags(*stream),
+            Self::AppleSpeech(_) => Vec::new(),
+        }
+    }
+}
+
 /// Where the first token with letters or digits starts. A punctuation-only
 /// token carries no word to hold against the speech before it.
 pub(super) fn spoken_text_start_ms(tokens: &[transcribe_cpp::Token]) -> Option<u64> {

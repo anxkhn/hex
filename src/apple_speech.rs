@@ -1,11 +1,14 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_float, c_int, c_void};
+use std::marker::PhantomData;
 use std::ptr;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::transcription::Transcript;
+use crate::transcription::engine::Partial;
 use color_eyre::eyre::{Result, eyre};
+use serde::Deserialize;
 
 const READINESS_CACHE_TTL: Duration = Duration::from_secs(5);
 
@@ -16,15 +19,46 @@ unsafe extern "C" {
         session: *mut c_void,
         samples: *const c_float,
         count: usize,
+        vocabulary_json: *const c_char,
         error: *mut *mut c_char,
     ) -> *mut c_char;
+    fn hex_apple_speech_stream_begin(
+        session: *mut c_void,
+        vocabulary_json: *const c_char,
+        error: *mut *mut c_char,
+    ) -> *mut c_void;
+    fn hex_apple_speech_stream_feed(
+        stream: *mut c_void,
+        samples: *const c_float,
+        count: usize,
+        error: *mut *mut c_char,
+    ) -> c_int;
+    fn hex_apple_speech_stream_partial(stream: *mut c_void) -> *mut c_char;
+    fn hex_apple_speech_stream_finalize(
+        stream: *mut c_void,
+        error: *mut *mut c_char,
+    ) -> *mut c_char;
+    fn hex_apple_speech_stream_cancel(stream: *mut c_void);
+    fn hex_apple_speech_stream_release(stream: *mut c_void);
     fn hex_apple_speech_release(session: *mut c_void);
     fn hex_apple_speech_free_string(string: *mut c_char);
+}
+
+#[derive(Deserialize)]
+struct BridgePartial {
+    stable: String,
+    tentative: String,
 }
 
 pub struct AppleSpeech {
     session: *mut c_void,
     selection: crate::transcription::models::TranscriptionSelection,
+}
+
+pub struct AppleSpeechStream<'a> {
+    stream: *mut c_void,
+    finalized: Option<Transcript>,
+    _session: PhantomData<&'a mut AppleSpeech>,
 }
 
 #[derive(Default)]
@@ -43,6 +77,7 @@ fn readiness() -> std::sync::MutexGuard<'static, ReadinessState> {
 
 // The retained Swift actor is safe to move to the dedicated inference thread.
 unsafe impl Send for AppleSpeech {}
+unsafe impl Send for AppleSpeechStream<'_> {}
 
 impl AppleSpeech {
     pub fn readiness_status(language: &str) -> Option<bool> {
@@ -95,10 +130,37 @@ impl AppleSpeech {
         &self.selection == selection
     }
 
+    pub fn can_stream(&self) -> bool {
+        std::env::var("HEX_STREAMING").as_deref() != Ok("0")
+    }
+
+    pub fn begin_stream(&mut self) -> Result<AppleSpeechStream<'_>> {
+        let vocabulary = vocabulary_json();
+        let vocab_ptr = vocabulary.as_ref().map_or(ptr::null(), |raw| raw.as_ptr());
+        let mut error = ptr::null_mut();
+        let stream = unsafe { hex_apple_speech_stream_begin(self.session, vocab_ptr, &mut error) };
+        if stream.is_null() {
+            return Err(take_error(error));
+        }
+        Ok(AppleSpeechStream {
+            stream,
+            finalized: None,
+            _session: PhantomData,
+        })
+    }
+
     pub fn transcribe(&mut self, samples: &[f32]) -> Result<Transcript> {
+        let vocabulary = vocabulary_json();
+        let vocab_ptr = vocabulary.as_ref().map_or(ptr::null(), |raw| raw.as_ptr());
         let mut error = ptr::null_mut();
         let json = unsafe {
-            hex_apple_speech_transcribe(self.session, samples.as_ptr(), samples.len(), &mut error)
+            hex_apple_speech_transcribe(
+                self.session,
+                samples.as_ptr(),
+                samples.len(),
+                vocab_ptr,
+                &mut error,
+            )
         };
         if json.is_null() {
             return Err(take_error(error));
@@ -107,6 +169,68 @@ impl AppleSpeech {
         let decoded = serde_json::from_slice::<Transcript>(bytes).map_err(Into::into);
         unsafe { hex_apple_speech_free_string(json) };
         decoded
+    }
+}
+
+impl AppleSpeechStream<'_> {
+    pub fn feed(&mut self, samples: &[f32]) -> std::result::Result<(), String> {
+        if samples.is_empty() {
+            return Ok(());
+        }
+        let mut error = ptr::null_mut();
+        let status = unsafe {
+            hex_apple_speech_stream_feed(self.stream, samples.as_ptr(), samples.len(), &mut error)
+        };
+        if status != 0 {
+            return Err(take_error(error).to_string());
+        }
+        Ok(())
+    }
+
+    pub fn partial(&self) -> Partial {
+        let json = unsafe { hex_apple_speech_stream_partial(self.stream) };
+        if json.is_null() {
+            return Partial::default();
+        }
+        let bytes = unsafe { CStr::from_ptr(json) }.to_bytes();
+        let parsed = serde_json::from_slice::<BridgePartial>(bytes).ok();
+        unsafe { hex_apple_speech_free_string(json) };
+        match parsed {
+            Some(partial) => Partial {
+                stable: partial.stable.trim_start().to_string(),
+                tentative: partial.tentative,
+            },
+            None => Partial::default(),
+        }
+    }
+
+    pub fn finalize(&mut self) -> std::result::Result<Transcript, String> {
+        let mut error = ptr::null_mut();
+        let json = unsafe { hex_apple_speech_stream_finalize(self.stream, &mut error) };
+        if json.is_null() {
+            return Err(take_error(error).to_string());
+        }
+        let bytes = unsafe { CStr::from_ptr(json) }.to_bytes();
+        let decoded = serde_json::from_slice::<Transcript>(bytes).map_err(|err| err.to_string());
+        unsafe { hex_apple_speech_free_string(json) };
+        let transcript = decoded?;
+        self.finalized = Some(transcript.clone());
+        Ok(transcript)
+    }
+
+    pub fn finalized(&self) -> Option<&Transcript> {
+        self.finalized.as_ref()
+    }
+
+    #[allow(dead_code)]
+    pub fn cancel(&mut self) {
+        unsafe { hex_apple_speech_stream_cancel(self.stream) };
+    }
+}
+
+impl Drop for AppleSpeechStream<'_> {
+    fn drop(&mut self) {
+        unsafe { hex_apple_speech_stream_release(self.stream) };
     }
 }
 
@@ -122,6 +246,15 @@ impl Drop for AppleSpeech {
             }
         }
     }
+}
+
+fn vocabulary_json() -> Option<CString> {
+    let terms = crate::dictation::vocabulary::apple_speech_terms();
+    if terms.is_empty() {
+        return None;
+    }
+    let json = serde_json::to_string(&terms).ok()?;
+    CString::new(json).ok()
 }
 
 fn with_locale<T>(language: &str, operation: impl FnOnce(*const c_char) -> T) -> Result<T> {

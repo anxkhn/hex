@@ -39,6 +39,7 @@ impl Feature {
             Self::DoubleTapModifiers => "Double-tap Option, Command, or Globe",
             Self::BenchmarkDetails => "Model test details",
             Self::ParakeetUltra => "Parakeet Ultra",
+            Self::AppleSpeech => "Apple Speech",
             Self::StandaloneSpecialKeys => "Special keys alone",
             Self::HistoryStats => "Dictation stats",
             Self::HistoryStatsStrip => "Stats on History",
@@ -205,6 +206,9 @@ impl Feature {
             }
             Self::ParakeetUltra => {
                 "Offer Parakeet Ultra, a tuned Parakeet v3 from Moondream, in the speech model list"
+            }
+            Self::AppleSpeech => {
+                "Offer Apple Speech, macOS 26's on-device SpeechAnalyzer with live streaming, in the speech model list"
             }
             Self::StandaloneSpecialKeys if cfg!(target_os = "windows") => {
                 "Use Insert, Home, End, Page Up, or Page Down as a shortcut by itself"

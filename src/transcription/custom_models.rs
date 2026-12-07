@@ -512,6 +512,9 @@ fn fallback_reason_where(
         TranscriptionModelId::ParakeetUltra => {
             (!crate::labs::parakeet_ultra()).then_some(FallbackReason::LabsOff)
         }
+        TranscriptionModelId::AppleSpeech => (!cfg!(target_os = "macos")
+            || !crate::labs::apple_speech())
+        .then_some(FallbackReason::LabsOff),
         _ => None,
     }
 }
@@ -1824,8 +1827,8 @@ mod tests {
         // selection gate names LabsOff, as for Parakeet Ultra: the saved
         // choice stays saved and the listener runs the fallback.
         let model = definition(id);
-        assert!(!model.available_where(false, false));
-        assert!(model.available_where(true, false));
+        assert!(!model.available_where(false, false, false));
+        assert!(model.available_where(true, false, false));
         let saved = TranscriptionSelection {
             model: TranscriptionModelId::Custom(id),
             language: "en".into(),
@@ -1852,8 +1855,8 @@ mod tests {
             import_with_types(&plain, None, &AtomicBool::new(false), TensorTypes::STANDARD)
                 .unwrap();
         assert!(!uses_k_quants(plain_id));
-        assert!(definition(plain_id).available_where(false, false));
-        assert!(definition(plain_id).available_where(true, false));
+        assert!(definition(plain_id).available_where(false, false, false));
+        assert!(definition(plain_id).available_where(true, false, false));
         remove(plain_id).unwrap();
         remove(id).unwrap();
         assert!(!is_registered(id));

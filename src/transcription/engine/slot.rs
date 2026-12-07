@@ -65,7 +65,7 @@ impl ModelSlot {
             return None;
         };
         let selection = model.gguf_selection()?.clone();
-        let streams = model.stream_options().is_some();
+        let streams = model.stream_plan().is_some();
         let model_streams = streams_somewhere(model, &selection);
         *self = Self::Parked {
             selection: selection.clone(),
@@ -100,13 +100,14 @@ impl ModelSlot {
                 #[cfg(target_os = "macos")]
                 let backend = None;
                 let selection = model.gguf_selection().cloned();
-                let model_streams = selection
-                    .as_ref()
-                    .is_some_and(|selection| streams_somewhere(model, selection));
+                let model_streams = match &selection {
+                    Some(selection) => streams_somewhere(model, selection),
+                    None => model.supports_streaming(),
+                };
                 HeldState::Loaded {
                     selection,
                     backend,
-                    streams: model.stream_options().is_some(),
+                    streams: model.stream_plan().is_some(),
                     model_streams,
                 }
             }

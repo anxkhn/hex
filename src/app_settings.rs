@@ -3106,7 +3106,14 @@ mod tests {
                 .unwrap();
 
         settings.migrate_disabled_transcription_model();
-        assert_eq!(settings.transcription, TranscriptionSelection::default());
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                settings.transcription.model,
+                TranscriptionModelId::AppleSpeech
+            );
+        } else {
+            assert_eq!(settings.transcription, TranscriptionSelection::default());
+        }
     }
 
     #[test]

@@ -134,17 +134,27 @@ impl GgufArtifact {
 }
 
 impl ModelDefinition {
-    /// A catalog GGUF model, or an import that is on, present, and unchanged.
+    /// A catalog GGUF model, Apple Speech when its macOS Lab is on, or an
+    /// import that is on, present, and unchanged.
     pub fn available(&self) -> bool {
-        self.available_where(crate::labs::k_quant_models(), crate::labs::parakeet_ultra())
+        self.available_where(
+            crate::labs::k_quant_models(),
+            crate::labs::parakeet_ultra(),
+            crate::labs::apple_speech(),
+        )
     }
 
-    /// [`available`] against `k_quants` and `parakeet_ultra` rather than this
-    /// process's Labs switches (Smaller model files, Parakeet Ultra), so a
-    /// test or `hex settings apply` can decide them from settings.
-    pub(crate) fn available_where(&self, k_quants: bool, parakeet_ultra: bool) -> bool {
+    /// [`available`] against `k_quants`, `parakeet_ultra`, and `apple_speech`
+    /// rather than this process's Labs switches, so a test or
+    /// `hex settings apply` can decide them from settings.
+    pub(crate) fn available_where(
+        &self,
+        k_quants: bool,
+        parakeet_ultra: bool,
+        apple_speech: bool,
+    ) -> bool {
         match (&self.runtime, self.id) {
-            (ModelRuntime::AppleSpeech, _) => false,
+            (ModelRuntime::AppleSpeech, _) => cfg!(target_os = "macos") && apple_speech,
             (ModelRuntime::Gguf(_), TranscriptionModelId::Custom(id)) => {
                 super::custom_models::usable(id)
                     && (!super::custom_models::uses_k_quants(id) || k_quants)
@@ -257,7 +267,7 @@ impl ModelDefinition {
             ModelRuntime::Gguf(artifact) => {
                 super::readiness::vocabulary_use_for_architecture(artifact.architecture)
             }
-            ModelRuntime::AppleSpeech => VocabularyUse::None,
+            ModelRuntime::AppleSpeech => VocabularyUse::Prompt,
         }
     }
 
@@ -271,7 +281,9 @@ impl ModelDefinition {
             ModelRuntime::Gguf(artifact) => {
                 crate::dictation::vocabulary::terms_read(entries, artifact.architecture)
             }
-            _ => 0,
+            ModelRuntime::AppleSpeech => {
+                crate::dictation::vocabulary::apple_speech_terms_read(entries)
+            }
         }
     }
 
@@ -611,7 +623,7 @@ pub const MODELS: &[ModelDefinition] = &[
         name: text("Apple Speech"),
         realtime: "On device",
         word_error_rate: None,
-        streams: false,
+        streams: true,
         runtime: ModelRuntime::AppleSpeech,
         languages: languages(&["*"]),
         accepts_language_hint: true,

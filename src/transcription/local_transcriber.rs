@@ -612,6 +612,10 @@ impl LocalTranscriber {
         self.session.stream_options()
     }
 
+    pub(crate) fn stream_plan(&self) -> Option<transcribe_cpp::StreamOptions> {
+        self.stream_options().cloned()
+    }
+
     /// Whether this model's family can stream on some device.
     pub(crate) fn supports_streaming(&self) -> bool {
         self.session.supports_streaming()

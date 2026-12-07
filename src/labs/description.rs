@@ -92,6 +92,9 @@ impl Feature {
             Self::ParakeetUltra => {
                 "Offer Parakeet Ultra, a tuned Parakeet v3 from Moondream, in the speech model list"
             }
+            Self::AppleSpeech => {
+                "Offer Apple Speech, macOS 26's on-device SpeechAnalyzer with live streaming, in the speech model list"
+            }
             Self::StandaloneSpecialKeys if cfg!(target_os = "windows") => {
                 "Use Insert, Home, End, Page Up, or Page Down as a shortcut by itself"
             }

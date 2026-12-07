@@ -239,7 +239,10 @@ fn model_row(ui: &Ui, p: Paint, entry: &Entry, language: &str) -> El {
         );
     }
     // A catalog model behind its own Labs toggle says so.
-    if def.id == TranscriptionModelId::ParakeetUltra {
+    if matches!(
+        def.id,
+        TranscriptionModelId::ParakeetUltra | TranscriptionModelId::AppleSpeech
+    ) {
         title = title.child(Badge::new(tr("Labs")).build(p.k));
     }
     let line = |key: &str, copy: String, color| {

@@ -13,6 +13,133 @@ private struct BridgeTranscript: Codable {
     let segments: [BridgeSegment]
 }
 
+private struct BridgePartial: Codable {
+    let stable: String
+    let tentative: String
+}
+
+private let sourceSampleRate: Double = 16_000
+private let maxPendingStreamSamples = 16_000 * 10
+
+private let sourceAudioFormat = AVAudioFormat(
+    commonFormat: .pcmFormatFloat32,
+    sampleRate: sourceSampleRate,
+    channels: 1,
+    interleaved: false
+)!
+
+private func makeSourcePCMBuffer(samples: [Float]) throws -> AVAudioPCMBuffer {
+    guard !samples.isEmpty,
+          let buffer = AVAudioPCMBuffer(
+              pcmFormat: sourceAudioFormat,
+              frameCapacity: AVAudioFrameCount(samples.count)
+          ),
+          let channel = buffer.floatChannelData?[0] else {
+        throw BridgeError("Could not allocate an Apple Speech audio buffer.")
+    }
+    buffer.frameLength = AVAudioFrameCount(samples.count)
+    samples.withUnsafeBufferPointer { source in
+        channel.update(from: source.baseAddress!, count: samples.count)
+    }
+    return buffer
+}
+
+private func parseVocabulary(_ raw: UnsafePointer<CChar>?) -> [String] {
+    guard let raw else { return [] }
+    let data = Data(String(cString: raw).utf8)
+    guard let decoded = try? JSONDecoder().decode([String].self, from: data) else {
+        return []
+    }
+    return decoded
+}
+
+@available(macOS 26.0, *)
+private func makeAnalysisContext(_ vocabulary: [String]) -> AnalysisContext {
+    let context = AnalysisContext()
+    if !vocabulary.isEmpty {
+        context.contextualStrings[.general] = vocabulary
+    }
+    return context
+}
+
+@available(macOS 26.0, *)
+private final class AppleSpeechAudioConverter: @unchecked Sendable {
+    private let targetFormat: AVAudioFormat
+    private var converter: AVAudioConverter?
+
+    init(targetFormat: AVAudioFormat) {
+        self.targetFormat = targetFormat
+    }
+
+    func convert(samples: [Float]) throws -> [AnalyzerInput] {
+        let sourceBuffer = try makeSourcePCMBuffer(samples: samples)
+        if sourceBuffer.format == targetFormat {
+            return [AnalyzerInput(buffer: sourceBuffer)]
+        }
+        if converter == nil {
+            converter = AVAudioConverter(from: sourceBuffer.format, to: targetFormat)
+        }
+        guard let converter else {
+            throw BridgeError("Could not create an Apple Speech audio converter.")
+        }
+
+        let capacity = AVAudioFrameCount(
+            ceil(Double(sourceBuffer.frameLength) * targetFormat.sampleRate / sourceBuffer.format.sampleRate)
+        ) + 64
+        guard let outputBuffer = AVAudioPCMBuffer(
+            pcmFormat: targetFormat,
+            frameCapacity: capacity
+        ) else {
+            throw BridgeError("Could not allocate a converted Apple Speech audio buffer.")
+        }
+
+        var supplied = false
+        var conversionError: NSError?
+        let status = converter.convert(to: outputBuffer, error: &conversionError) { _, inputStatus in
+            if supplied {
+                inputStatus.pointee = .noDataNow
+                return nil
+            }
+            supplied = true
+            inputStatus.pointee = .haveData
+            return sourceBuffer
+        }
+        guard status != .error, conversionError == nil else {
+            throw conversionError ?? BridgeError("Apple Speech audio conversion failed.")
+        }
+        guard outputBuffer.frameLength > 0 else { return [] }
+        return [AnalyzerInput(buffer: outputBuffer)]
+    }
+
+    func flush() throws -> [AnalyzerInput] {
+        guard let converter else { return [] }
+        var inputs: [AnalyzerInput] = []
+        while true {
+            guard let outputBuffer = AVAudioPCMBuffer(
+                pcmFormat: targetFormat,
+                frameCapacity: 1024
+            ) else {
+                throw BridgeError("Could not allocate a flush buffer for Apple Speech.")
+            }
+            var conversionError: NSError?
+            let status = converter.convert(to: outputBuffer, error: &conversionError) { _, inputStatus in
+                inputStatus.pointee = .endOfStream
+                return nil
+            }
+            if let conversionError {
+                throw conversionError
+            }
+            if outputBuffer.frameLength > 0 {
+                inputs.append(AnalyzerInput(buffer: outputBuffer))
+            }
+            if status == .endOfStream || outputBuffer.frameLength == 0 {
+                break
+            }
+        }
+        return inputs
+    }
+}
+
 @available(macOS 26.0, *)
 private actor AppleSpeechAssetReservations {
     static let shared = AppleSpeechAssetReservations()
@@ -100,7 +227,7 @@ private actor AppleSpeechAssetReservations {
 @available(macOS 26.0, *)
 private actor AppleSpeechSession {
     let locale: Locale
-    private var prepared: (SpeechTranscriber, SpeechAnalyzer)?
+    private var prepared: (SpeechTranscriber, SpeechAnalyzer, AVAudioFormat)?
     private var localeReserved = false
     private var releaseWhenIdle = false
     private var transcriptionActive = false
@@ -125,22 +252,25 @@ private actor AppleSpeechSession {
             guard await AssetInventory.status(forModules: [transcriber]) == .installed else {
                 throw BridgeError("Apple Speech assets are not installed for \(locale.identifier).")
             }
-            let analyzer = makeAnalyzer(transcriber)
-            try await analyzer.prepareToAnalyze(in: Self.audioFormat)
-            prepared = (transcriber, analyzer)
+            let format = await SpeechAnalyzer.bestAvailableAudioFormat(
+                compatibleWith: [transcriber]
+            ) ?? sourceAudioFormat
+            let analyzer = makeAnalyzer(transcriber, vocabulary: [])
+            try await analyzer.prepareToAnalyze(in: format)
+            prepared = (transcriber, analyzer, format)
         } catch {
             await releaseAssets()
             throw error
         }
     }
 
-    func transcribe(samples: [Float]) async throws -> BridgeTranscript {
+    func transcribe(samples: [Float], vocabulary: [String]) async throws -> BridgeTranscript {
         guard !transcriptionActive else {
             throw BridgeError("Apple Speech is still canceling the previous transcription.")
         }
         transcriptionActive = true
         do {
-            let transcript = try await performTranscription(samples: samples)
+            let transcript = try await performTranscription(samples: samples, vocabulary: vocabulary)
             await finishTranscription()
             return transcript
         } catch {
@@ -166,33 +296,33 @@ private actor AppleSpeechSession {
         }
     }
 
-    private func performTranscription(samples: [Float]) async throws -> BridgeTranscript {
+    private func performTranscription(
+        samples: [Float],
+        vocabulary: [String]
+    ) async throws -> BridgeTranscript {
         let transcriber: SpeechTranscriber
         let analyzer: SpeechAnalyzer
-        if let prepared {
-            (transcriber, analyzer) = prepared
+        let targetFormat: AVAudioFormat
+        if vocabulary.isEmpty, let prepared {
+            (transcriber, analyzer, targetFormat) = prepared
             self.prepared = nil
         } else {
+            self.prepared = nil
             transcriber = SpeechTranscriber(locale: locale, preset: .transcription)
-            analyzer = makeAnalyzer(transcriber)
+            targetFormat = await SpeechAnalyzer.bestAvailableAudioFormat(
+                compatibleWith: [transcriber]
+            ) ?? sourceAudioFormat
+            analyzer = makeAnalyzer(transcriber, vocabulary: vocabulary)
         }
 
-        guard let buffer = AVAudioPCMBuffer(
-            pcmFormat: Self.audioFormat,
-            frameCapacity: AVAudioFrameCount(samples.count)
-        ) else {
-            throw BridgeError("Could not allocate an Apple Speech audio buffer.")
-        }
-        buffer.frameLength = AVAudioFrameCount(samples.count)
-        guard let channel = buffer.floatChannelData?[0] else {
-            throw BridgeError("Apple Speech did not provide a mono audio channel.")
-        }
-        samples.withUnsafeBufferPointer { source in
-            channel.update(from: source.baseAddress!, count: samples.count)
-        }
+        let converter = AppleSpeechAudioConverter(targetFormat: targetFormat)
+        var inputs = try converter.convert(samples: samples)
+        inputs.append(contentsOf: try converter.flush())
 
         let input = AsyncStream<AnalyzerInput> { continuation in
-            continuation.yield(AnalyzerInput(buffer: buffer))
+            for item in inputs {
+                continuation.yield(item)
+            }
             continuation.finish()
         }
         let results = Task {
@@ -264,22 +394,214 @@ private actor AppleSpeechSession {
         return BridgeTranscript(text: finalText, segments: segments)
     }
 
-    private func makeAnalyzer(_ transcriber: SpeechTranscriber) -> SpeechAnalyzer {
+    private func makeAnalyzer(
+        _ transcriber: SpeechTranscriber,
+        vocabulary: [String]
+    ) -> SpeechAnalyzer {
         SpeechAnalyzer(
             modules: [transcriber],
             options: SpeechAnalyzer.Options(
                 priority: .userInitiated,
-                modelRetention: .lingering
-            )
+                modelRetention: .processLifetime
+            ),
+            analysisContext: makeAnalysisContext(vocabulary)
         )
     }
+}
 
-    private static let audioFormat = AVAudioFormat(
-        commonFormat: .pcmFormatFloat32,
-        sampleRate: 16_000,
-        channels: 1,
-        interleaved: false
-    )!
+@available(macOS 26.0, *)
+private final class AppleSpeechLiveStream: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: AsyncStream<AnalyzerInput>.Continuation?
+    private var converter: AppleSpeechAudioConverter?
+    private var pending: [[Float]] = []
+    private var pendingSamples = 0
+    private var stable = ""
+    private var tentative = ""
+    private var segments: [BridgeSegment] = []
+    private var isClosed = false
+    private var setupError: Error?
+    private var setupTask: Task<(SpeechAnalyzer, Task<Void, Never>), Error>?
+
+    init(locale: Locale, vocabulary: [String]) {
+        setupTask = Task.detached { [weak self] in
+            guard let self else {
+                throw BridgeError("Apple Speech live stream was released before starting.")
+            }
+            do {
+                return try await self.start(locale: locale, vocabulary: vocabulary)
+            } catch {
+                self.lock.withLock { self.setupError = error }
+                throw error
+            }
+        }
+    }
+
+    private func start(
+        locale: Locale,
+        vocabulary: [String]
+    ) async throws -> (SpeechAnalyzer, Task<Void, Never>) {
+        let transcriber = SpeechTranscriber(
+            locale: locale,
+            transcriptionOptions: [],
+            reportingOptions: [.volatileResults],
+            attributeOptions: []
+        )
+        let format = await SpeechAnalyzer.bestAvailableAudioFormat(
+            compatibleWith: [transcriber]
+        ) ?? sourceAudioFormat
+        let (stream, continuation) = AsyncStream.makeStream(of: AnalyzerInput.self)
+        let analyzer = SpeechAnalyzer(
+            inputSequence: stream,
+            modules: [transcriber],
+            options: SpeechAnalyzer.Options(
+                priority: .userInitiated,
+                modelRetention: .processLifetime
+            ),
+            analysisContext: makeAnalysisContext(vocabulary)
+        )
+
+        let results = Task.detached { [weak self] in
+            do {
+                for try await result in transcriber.results {
+                    guard let self else { return }
+                    let piece = String(result.text.characters)
+                    self.lock.withLock {
+                        if result.isFinal {
+                            self.stable += piece
+                            self.tentative = ""
+                            let trimmed = piece.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !trimmed.isEmpty {
+                                let start = result.range.start.seconds
+                                let end = result.range.end.seconds
+                                self.segments.append(
+                                    BridgeSegment(
+                                        startMs: Int64((start * 1_000).rounded()),
+                                        endMs: Int64((end * 1_000).rounded()),
+                                        text: trimmed
+                                    )
+                                )
+                            }
+                        } else {
+                            self.tentative = piece
+                        }
+                    }
+                }
+            } catch {
+                // Cancellation ends the results sequence.
+            }
+        }
+
+        let audioConverter = AppleSpeechAudioConverter(targetFormat: format)
+        lock.withLock {
+            self.converter = audioConverter
+            if isClosed {
+                for chunk in pending {
+                    Self.yieldLocked(chunk, converter: audioConverter, continuation: continuation)
+                }
+                pending.removeAll()
+                pendingSamples = 0
+                Self.flushAndFinishLocked(converter: audioConverter, continuation: continuation)
+                return
+            }
+            self.continuation = continuation
+            for chunk in pending {
+                Self.yieldLocked(chunk, converter: audioConverter, continuation: continuation)
+            }
+            pending.removeAll()
+            pendingSamples = 0
+        }
+
+        return (analyzer, results)
+    }
+
+    func feed(samples: [Float]) throws {
+        guard !samples.isEmpty else { return }
+        try lock.withLock {
+            if let setupError {
+                throw setupError
+            }
+            guard !isClosed else { return }
+            if let continuation, let converter {
+                for input in try converter.convert(samples: samples) {
+                    continuation.yield(input)
+                }
+            } else {
+                pending.append(samples)
+                pendingSamples += samples.count
+                while pendingSamples > maxPendingStreamSamples, !pending.isEmpty {
+                    let dropped = pending.removeFirst()
+                    pendingSamples -= dropped.count
+                }
+            }
+        }
+    }
+
+    func partial() -> BridgePartial {
+        lock.withLock {
+            BridgePartial(stable: stable, tentative: tentative)
+        }
+    }
+
+    func finalize() async throws -> BridgeTranscript {
+        guard let setupTask else {
+            throw BridgeError("Apple Speech live stream is already closed.")
+        }
+        lock.withLock {
+            if !isClosed {
+                isClosed = true
+                if let continuation, let converter {
+                    Self.flushAndFinishLocked(converter: converter, continuation: continuation)
+                    self.continuation = nil
+                }
+            }
+        }
+        let (analyzer, results) = try await setupTask.value
+        try await analyzer.finalizeAndFinishThroughEndOfInput()
+        await results.value
+        return lock.withLock {
+            let finalText = (stable + tentative).trimmingCharacters(in: .whitespacesAndNewlines)
+            return BridgeTranscript(text: finalText, segments: segments)
+        }
+    }
+
+    func cancel() async {
+        let task = lock.withLock { () -> Task<(SpeechAnalyzer, Task<Void, Never>), Error>? in
+            isClosed = true
+            pending.removeAll()
+            pendingSamples = 0
+            continuation?.finish()
+            continuation = nil
+            return setupTask
+        }
+        guard let task, let (analyzer, results) = try? await task.value else { return }
+        results.cancel()
+        await analyzer.cancelAndFinishNow()
+    }
+
+    private static func yieldLocked(
+        _ samples: [Float],
+        converter: AppleSpeechAudioConverter,
+        continuation: AsyncStream<AnalyzerInput>.Continuation
+    ) {
+        if let inputs = try? converter.convert(samples: samples) {
+            for input in inputs {
+                continuation.yield(input)
+            }
+        }
+    }
+
+    private static func flushAndFinishLocked(
+        converter: AppleSpeechAudioConverter,
+        continuation: AsyncStream<AnalyzerInput>.Continuation
+    ) {
+        if let inputs = try? converter.flush() {
+            for input in inputs {
+                continuation.yield(input)
+            }
+        }
+        continuation.finish()
+    }
 }
 
 private struct BridgeError: LocalizedError {
@@ -330,6 +652,7 @@ private func blocking<Value: Sendable>(
 private let capabilityTimeout: TimeInterval = 5
 private let preparationTimeout: TimeInterval = 15 * 60
 private let transcriptionTimeout: TimeInterval = 2 * 60
+private let streamFinalizeTimeout: TimeInterval = 30
 private let releaseTimeout: TimeInterval = 5
 
 private func locale(_ identifier: UnsafePointer<CChar>?) -> Locale? {
@@ -346,21 +669,10 @@ private func writeError(
     )
 }
 
-private func authorization() async -> SFSpeechRecognizerAuthorizationStatus {
-    let status = SFSpeechRecognizer.authorizationStatus()
-    guard status == .notDetermined else { return status }
-    return await withCheckedContinuation { continuation in
-        SFSpeechRecognizer.requestAuthorization { status in
-            continuation.resume(returning: status)
-        }
-    }
-}
-
 @_cdecl("hex_apple_speech_ready")
 public func hexAppleSpeechReady(_ identifier: UnsafePointer<CChar>?) -> Int32 {
     guard #available(macOS 26.0, *),
           SpeechTranscriber.isAvailable,
-          SFSpeechRecognizer.authorizationStatus() == .authorized,
           let requested = locale(identifier) else {
         return 0
     }
@@ -392,9 +704,6 @@ public func hexAppleSpeechPrepare(
         timeout: preparationTimeout,
         operationName: "Apple Speech preparation"
     ) {
-        guard await authorization() == .authorized else {
-            throw BridgeError("Speech Recognition access is required to use Apple Speech.")
-        }
         guard let supported = await SpeechTranscriber.supportedLocale(
             equivalentTo: requested
         ) else {
@@ -418,6 +727,7 @@ public func hexAppleSpeechTranscribe(
     _ opaque: UnsafeMutableRawPointer?,
     _ samples: UnsafePointer<Float>?,
     _ count: Int,
+    _ vocabularyJson: UnsafePointer<CChar>?,
     _ errorOutput: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
 ) -> UnsafeMutablePointer<CChar>? {
     guard #available(macOS 26.0, *), let opaque, let samples, count > 0 else {
@@ -426,11 +736,12 @@ public func hexAppleSpeechTranscribe(
     }
     let session = Unmanaged<AppleSpeechSession>.fromOpaque(opaque).takeUnretainedValue()
     let audio = Array(UnsafeBufferPointer(start: samples, count: count))
+    let vocabulary = parseVocabulary(vocabularyJson)
     let result: Result<BridgeTranscript, Error> = blocking(
         timeout: transcriptionTimeout,
         operationName: "Apple Speech transcription"
     ) {
-        try await session.transcribe(samples: audio)
+        try await session.transcribe(samples: audio, vocabulary: vocabulary)
     }
     switch result {
     case .success(let transcript):
@@ -445,6 +756,104 @@ public func hexAppleSpeechTranscribe(
         writeError(failure, to: errorOutput)
         return nil
     }
+}
+
+@_cdecl("hex_apple_speech_stream_begin")
+public func hexAppleSpeechStreamBegin(
+    _ opaque: UnsafeMutableRawPointer?,
+    _ vocabularyJson: UnsafePointer<CChar>?,
+    _ errorOutput: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+) -> UnsafeMutableRawPointer? {
+    guard #available(macOS 26.0, *), let opaque else {
+        writeError(BridgeError("Apple Speech requires macOS 26."), to: errorOutput)
+        return nil
+    }
+    let session = Unmanaged<AppleSpeechSession>.fromOpaque(opaque).takeUnretainedValue()
+    let vocabulary = parseVocabulary(vocabularyJson)
+    let stream = AppleSpeechLiveStream(locale: session.locale, vocabulary: vocabulary)
+    return Unmanaged.passRetained(stream).toOpaque()
+}
+
+@_cdecl("hex_apple_speech_stream_feed")
+public func hexAppleSpeechStreamFeed(
+    _ opaque: UnsafeMutableRawPointer?,
+    _ samples: UnsafePointer<Float>?,
+    _ count: Int,
+    _ errorOutput: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+) -> Int32 {
+    guard #available(macOS 26.0, *), let opaque else {
+        writeError(BridgeError("Apple Speech live stream is not open."), to: errorOutput)
+        return -1
+    }
+    guard let samples, count > 0 else { return 0 }
+    let stream = Unmanaged<AppleSpeechLiveStream>.fromOpaque(opaque).takeUnretainedValue()
+    let audio = Array(UnsafeBufferPointer(start: samples, count: count))
+    do {
+        try stream.feed(samples: audio)
+        return 0
+    } catch {
+        writeError(error, to: errorOutput)
+        return -1
+    }
+}
+
+@_cdecl("hex_apple_speech_stream_partial")
+public func hexAppleSpeechStreamPartial(_ opaque: UnsafeMutableRawPointer?) -> UnsafeMutablePointer<CChar>? {
+    guard #available(macOS 26.0, *), let opaque else { return nil }
+    let stream = Unmanaged<AppleSpeechLiveStream>.fromOpaque(opaque).takeUnretainedValue()
+    let partial = stream.partial()
+    guard let data = try? JSONEncoder().encode(partial) else { return nil }
+    return strdup(String(decoding: data, as: UTF8.self))
+}
+
+@_cdecl("hex_apple_speech_stream_finalize")
+public func hexAppleSpeechStreamFinalize(
+    _ opaque: UnsafeMutableRawPointer?,
+    _ errorOutput: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+) -> UnsafeMutablePointer<CChar>? {
+    guard #available(macOS 26.0, *), let opaque else {
+        writeError(BridgeError("Apple Speech live stream is not open."), to: errorOutput)
+        return nil
+    }
+    let stream = Unmanaged<AppleSpeechLiveStream>.fromOpaque(opaque).takeUnretainedValue()
+    let result: Result<BridgeTranscript, Error> = blocking(
+        timeout: streamFinalizeTimeout,
+        operationName: "Apple Speech live stream finalization"
+    ) {
+        try await stream.finalize()
+    }
+    switch result {
+    case .success(let transcript):
+        do {
+            let data = try JSONEncoder().encode(transcript)
+            return strdup(String(decoding: data, as: UTF8.self))
+        } catch {
+            writeError(error, to: errorOutput)
+            return nil
+        }
+    case .failure(let failure):
+        writeError(failure, to: errorOutput)
+        return nil
+    }
+}
+
+@_cdecl("hex_apple_speech_stream_cancel")
+public func hexAppleSpeechStreamCancel(_ opaque: UnsafeMutableRawPointer?) {
+    guard #available(macOS 26.0, *), let opaque else { return }
+    let stream = Unmanaged<AppleSpeechLiveStream>.fromOpaque(opaque).takeUnretainedValue()
+    _ = blocking(timeout: releaseTimeout, operationName: "Apple Speech live stream cancellation") {
+        await stream.cancel()
+    }
+}
+
+@_cdecl("hex_apple_speech_stream_release")
+public func hexAppleSpeechStreamRelease(_ opaque: UnsafeMutableRawPointer?) {
+    guard #available(macOS 26.0, *), let opaque else { return }
+    let stream = Unmanaged<AppleSpeechLiveStream>.fromOpaque(opaque).takeUnretainedValue()
+    _ = blocking(timeout: releaseTimeout, operationName: "Apple Speech live stream cleanup") {
+        await stream.cancel()
+    }
+    Unmanaged<AppleSpeechLiveStream>.fromOpaque(opaque).release()
 }
 
 @_cdecl("hex_apple_speech_release")

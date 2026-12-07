@@ -968,6 +968,23 @@ fn rows(ui: &Ui) -> Vec<Row> {
             ..ultra
         }
     });
+    if caps.os == super::platform::Os::Macos {
+        let apple_locked = Feature::AppleSpeech.managed().is_none()
+            && Feature::AppleSpeech.off_refusal(&ui.settings).is_some();
+        let apple = row(Feature::AppleSpeech, None);
+        rows.push(if apple.locked || !apple_locked {
+            apple
+        } else {
+            Row {
+                locked: true,
+                about: tr(
+                    "On while it is the dictation model. Choose another model to turn it off.",
+                )
+                .into(),
+                ..apple
+            }
+        });
+    }
     if caps.share_shortcut {
         rows.push(row(Feature::ShareShortcut, Some(&KEYBOARD)));
     }
@@ -1104,6 +1121,7 @@ fn row_key(lab: Lab) -> &'static str {
         Feature::DoubleTapModifiers => "lab-double-tap-modifiers",
         Feature::BenchmarkDetails => "lab-benchmark-details",
         Feature::ParakeetUltra => "lab-parakeet-ultra",
+        Feature::AppleSpeech => "lab-apple-speech",
         Feature::StandaloneSpecialKeys => "lab-special-keys",
         Feature::HistoryStats => "lab-history-stats",
         Feature::HistoryStatsStrip => "lab-history-stats-strip",

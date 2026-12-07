@@ -105,6 +105,7 @@ impl TranscriptionModelId {
     /// runs a fallback (`custom_models::runnable`).
     pub const fn is_labs_gated(self) -> bool {
         matches!(self, Self::Custom(_) | Self::ParakeetUltra)
+            || (cfg!(target_os = "macos") && matches!(self, Self::AppleSpeech))
     }
 }
 
@@ -396,22 +397,24 @@ pub fn validate(selection: &TranscriptionSelection) -> Result<ModelRef> {
         selection,
         crate::labs::k_quant_models(),
         crate::labs::parakeet_ultra(),
+        crate::labs::apple_speech(),
     )
 }
 
-/// [`validate`] against `k_quants` and `parakeet_ultra` rather than this
-/// process's Labs switches, so a test or `hex settings apply` can decide
-/// them from settings.
+/// [`validate`] against `k_quants`, `parakeet_ultra`, and `apple_speech`
+/// rather than this process's Labs switches, so a test or
+/// `hex settings apply` can decide them from settings.
 pub(crate) fn validate_where(
     selection: &TranscriptionSelection,
     k_quants: bool,
     parakeet_ultra: bool,
+    apple_speech: bool,
 ) -> Result<ModelRef> {
     if !is_known_language(&selection.language) {
         bail!("unsupported transcription language: {}", selection.language);
     }
     let model = definition(selection.model);
-    if !model.available_where(k_quants, parakeet_ultra) {
+    if !model.available_where(k_quants, parakeet_ultra, apple_speech) {
         bail!("{} is unavailable", model.name);
     }
     if !model.supports_language(&selection.language) {
@@ -1437,21 +1440,23 @@ mod tests {
     #[test]
     fn only_the_streaming_parakeet_artifacts_are_marked_streaming() {
         // transcribe.cpp advertises streaming for Parakeet's chunked-attention
-        // (Unified English) and cache-aware (Nemotron 3.5) variants; Whisper,
-        // Qwen3-ASR, Cohere, and the offline TDT checkpoints transcribe whole
-        // clips.
+        // (Unified English) and cache-aware (Nemotron 3.5) variants, and
+        // Apple Speech streams natively via SpeechAnalyzer on macOS 26+.
+        // Whisper, Qwen3-ASR, Cohere, and the offline TDT checkpoints
+        // transcribe whole clips.
         let streaming = MODELS
             .iter()
             .filter(|model| model.streams)
-            .map(|model| match &model.runtime {
-                ModelRuntime::Gguf(artifact) => artifact.variant.to_string(),
-                ModelRuntime::AppleSpeech => panic!("a streaming model has a GGUF artifact"),
+            .filter_map(|model| match &model.runtime {
+                ModelRuntime::Gguf(artifact) => Some(artifact.variant.to_string()),
+                ModelRuntime::AppleSpeech => None,
             })
             .collect::<Vec<_>>();
         assert_eq!(
             streaming,
             ["unified-en-0.6b", "nemotron-3.5-asr-streaming-0.6b"]
         );
+        assert!(definition(TranscriptionModelId::AppleSpeech).streams);
     }
 
     #[test]
@@ -1932,7 +1937,8 @@ mod tests {
                 QwenCleoAsr17B,
                 IvritWhisperLargeV3Turbo,
                 NbWhisperMedium,
-                KbWhisperMedium
+                KbWhisperMedium,
+                AppleSpeech,
             ]
         );
         assert_eq!(

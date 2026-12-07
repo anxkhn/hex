@@ -87,6 +87,19 @@ pub enum Transcriber {
 }
 
 #[cfg(target_os = "macos")]
+#[derive(Clone)]
+pub(crate) enum StreamPlan {
+    Gguf(transcribe_cpp::StreamOptions),
+    AppleSpeech,
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) enum ActiveStream<'a, 'b> {
+    Gguf(&'a mut transcribe_cpp::Stream<'b>),
+    AppleSpeech(crate::apple_speech::AppleSpeechStream<'a>),
+}
+
+#[cfg(target_os = "macos")]
 #[derive(Default)]
 pub struct WarmTranscriber {
     active: Option<Transcriber>,
@@ -277,10 +290,13 @@ impl WarmTranscriber {
         }
     }
 
-    /// Stream options of the warm model, when it can stream on its device.
-    pub(crate) fn stream_options(&self) -> Option<&transcribe_cpp::StreamOptions> {
+    /// Stream plan of the warm model, when it can stream on its device.
+    pub(crate) fn stream_plan(&self) -> Option<StreamPlan> {
         match &self.active {
-            Some(Transcriber::Gguf(model)) => model.stream_options(),
+            Some(Transcriber::Gguf(model)) => model.stream_options().cloned().map(StreamPlan::Gguf),
+            Some(Transcriber::AppleSpeech(model)) => {
+                model.can_stream().then_some(StreamPlan::AppleSpeech)
+            }
             _ => None,
         }
     }
@@ -289,6 +305,7 @@ impl WarmTranscriber {
     pub(crate) fn supports_streaming(&self) -> bool {
         match &self.active {
             Some(Transcriber::Gguf(model)) => model.supports_streaming(),
+            Some(Transcriber::AppleSpeech(_)) => true,
             _ => false,
         }
     }
@@ -303,12 +320,21 @@ impl WarmTranscriber {
 
     pub(crate) fn with_stream<R>(
         &mut self,
-        stream_options: &transcribe_cpp::StreamOptions,
+        plan: &StreamPlan,
         cancel: &transcribe_cpp::CancelToken,
-        drive: impl FnOnce(&mut transcribe_cpp::Stream<'_>) -> R,
+        drive: impl FnOnce(&mut ActiveStream<'_, '_>) -> R,
     ) -> transcribe_cpp::Result<R> {
-        match &mut self.active {
-            Some(Transcriber::Gguf(model)) => model.with_stream(stream_options, cancel, drive),
+        match (&mut self.active, plan) {
+            (Some(Transcriber::Gguf(model)), StreamPlan::Gguf(stream_options)) => model
+                .with_stream(stream_options, cancel, |stream| {
+                    drive(&mut ActiveStream::Gguf(stream))
+                }),
+            (Some(Transcriber::AppleSpeech(model)), StreamPlan::AppleSpeech) => {
+                let mut stream = model
+                    .begin_stream()
+                    .map_err(|error| transcribe_cpp::Error::Backend(error.to_string()))?;
+                Ok(drive(&mut ActiveStream::AppleSpeech(stream)))
+            }
             _ => Err(transcribe_cpp::Error::NotImplemented(
                 "the active transcriber cannot stream".into(),
             )),

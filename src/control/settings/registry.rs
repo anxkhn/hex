@@ -594,6 +594,11 @@ pub(super) const KEYS: &[Key] = &[
         "Labs: Parakeet Ultra, Moondream's post-trained Parakeet v3, in the Local transcription picker; stays on while it is the dictation model",
     ),
     key(
+        "labs.apple_speech",
+        Kind::Bool,
+        "Labs: Apple Speech, macOS 26's on-device SpeechAnalyzer with live streaming, in the Local transcription picker; stays on while it is the dictation model",
+    ),
+    key(
         "labs.standalone_special_keys",
         Kind::Bool,
         "Labs: shortcuts may use Menu, Pause, or Scroll Lock, alone or with modifiers (Linux); off puts such a shortcut back to its default",

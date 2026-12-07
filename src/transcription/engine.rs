@@ -1377,9 +1377,7 @@ impl Worker {
         commands: &Receiver<Command>,
         next: &mut VecDeque<Command>,
     ) {
-        let options = self
-            .model()
-            .and_then(|model| model.stream_options().cloned());
+        let options = self.model().and_then(|model| model.stream_plan());
         let Some(options) = options else {
             let loaded = self.slot.model().is_some();
             let model_streams = self.slot.model().and_then(|model| {
@@ -1495,9 +1493,7 @@ impl Worker {
         if cancel.is_cancelled() {
             return;
         }
-        let options = self
-            .model()
-            .and_then(|model| model.stream_options().cloned());
+        let options = self.model().and_then(|model| model.stream_plan());
         let Some(options) = options else {
             return;
         };

@@ -467,12 +467,33 @@ fn correct(transcript: &mut transcribe_cpp::Transcript, corrections: &SoundsLike
 /// slot, preventing long screen-term lists from triggering prompt echoes.
 pub(crate) const MAX_QWEN_TERMS: usize = 48;
 pub(crate) const QWEN_VOCABULARY_CHARS: usize = 1_000;
+/// Maximum vocabulary terms passed to Apple Speech's `AnalysisContext`
+/// contextual strings list.
+pub(crate) const MAX_APPLE_SPEECH_TERMS: usize = 100;
+pub(crate) const APPLE_SPEECH_VOCABULARY_CHARS: usize = 2_000;
 
 pub(crate) fn prompt_chars(architecture: &str) -> Option<usize> {
     match architecture {
         "whisper" => Some(500),
         _ => None,
     }
+}
+
+/// How many of `entries`, first in list order, Apple Speech reads through
+/// `AnalysisContext.contextualStrings`.
+pub(crate) fn apple_speech_terms_read(entries: &[VocabularyEntry]) -> usize {
+    vocabulary_terms_count(
+        entries,
+        MAX_APPLE_SPEECH_TERMS,
+        APPLE_SPEECH_VOCABULARY_CHARS,
+    )
+}
+
+/// The vocabulary terms Apple Speech runs pass through
+/// `AnalysisContext.contextualStrings[.general]`.
+#[cfg(target_os = "macos")]
+pub(crate) fn apple_speech_terms() -> Vec<String> {
+    transcription_terms(MAX_APPLE_SPEECH_TERMS, APPLE_SPEECH_VOCABULARY_CHARS)
 }
 
 /// How many of `entries`, first in list order, a model of this

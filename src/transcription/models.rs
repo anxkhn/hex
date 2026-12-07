@@ -899,14 +899,57 @@ fn verification_receipt_path(model_path: &Path) -> PathBuf {
     model_path.with_extension("gguf.verified.json")
 }
 
-/// The best starting selection for a dictation language: its first
-/// recommended runtime model. Unknown languages fall back to English, so an
-/// English system starts with Parakeet Unified English.
-pub fn recommended_selection(language: &str) -> TranscriptionSelection {
+/// Macs with less than 16 GiB of unified memory prefer Apple Speech when its
+/// Lab is enabled and its assets are ready, avoiding ~925 MB of GGUF RSS/mmap.
+const APPLE_SPEECH_LOW_RAM_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+#[cfg(target_os = "macos")]
+pub(crate) fn system_memory_bytes() -> Option<u64> {
+    if let Ok(gb) = std::env::var("HEX_SYSTEM_MEMORY_GB")
+        && let Ok(parsed) = gb.trim().parse::<u64>()
+    {
+        return parsed.checked_mul(1024 * 1024 * 1024);
+    }
+    let mut bytes: u64 = 0;
+    let mut size = std::mem::size_of::<u64>();
+    let name = c"hw.memsize";
+    // SAFETY: `hw.memsize` writes a 64-bit unsigned integer into `bytes`.
+    let status = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            (&raw mut bytes).cast(),
+            &raw mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (status == 0 && size == std::mem::size_of::<u64>()).then_some(bytes)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn system_memory_bytes() -> Option<u64> {
+    None
+}
+
+pub(crate) fn recommended_selection_for_memory(
+    language: &str,
+    ram_bytes: Option<u64>,
+    apple_speech_ready: bool,
+) -> TranscriptionSelection {
     let language = LANGUAGES
         .iter()
         .find(|(code, _)| *code == language)
         .map_or("en", |(code, _)| *code);
+    if cfg!(target_os = "macos")
+        && language != AUTO_LANGUAGE
+        && apple_speech_ready
+        && ram_bytes.is_some_and(|bytes| bytes < APPLE_SPEECH_LOW_RAM_THRESHOLD_BYTES)
+    {
+        return TranscriptionSelection {
+            model: TranscriptionModelId::AppleSpeech,
+            language: language.into(),
+        };
+    }
     let choices = choices_for_runtime(language);
     let model = choices
         .iter()
@@ -919,6 +962,19 @@ pub fn recommended_selection(language: &str) -> TranscriptionSelection {
         model,
         language: language.into(),
     }
+}
+
+/// The best starting selection for a dictation language: its first
+/// recommended runtime model. Unknown languages fall back to English, so an
+/// English system starts with Parakeet Unified English (or Apple Speech on
+/// `< 16 GB` Macs when the Apple Speech Lab is enabled and ready).
+pub fn recommended_selection(language: &str) -> TranscriptionSelection {
+    #[cfg(target_os = "macos")]
+    let apple_speech_ready =
+        crate::labs::apple_speech() && crate::apple_speech::AppleSpeech::is_ready(language);
+    #[cfg(not(target_os = "macos"))]
+    let apple_speech_ready = false;
+    recommended_selection_for_memory(language, system_memory_bytes(), apple_speech_ready)
 }
 
 pub(crate) fn modified_ns(metadata: &fs::Metadata) -> Option<u64> {
@@ -2351,5 +2407,35 @@ mod tests {
         assert_eq!(max_audio_chunk_samples("whisper", 30_000), Some(480_000));
         assert_eq!(max_audio_chunk_samples("whisper", 45_000), Some(480_000));
         assert_eq!(max_audio_chunk_samples("whisper", 20_000), Some(320_000));
+    }
+
+    #[test]
+    fn low_memory_mac_prefers_apple_speech_only_below_sixteen_gigabytes() {
+        let gib = 1024 * 1024 * 1024_u64;
+        let expected_8gb = if cfg!(target_os = "macos") {
+            TranscriptionModelId::AppleSpeech
+        } else {
+            TranscriptionModelId::ParakeetUnifiedEnglish
+        };
+        assert_eq!(
+            recommended_selection_for_memory("en", Some(8 * gib), true).model,
+            expected_8gb
+        );
+        assert_eq!(
+            recommended_selection_for_memory("en", Some(16 * gib), true).model,
+            TranscriptionModelId::ParakeetUnifiedEnglish
+        );
+        assert_eq!(
+            recommended_selection_for_memory("en", Some(24 * gib), true).model,
+            TranscriptionModelId::ParakeetUnifiedEnglish
+        );
+        assert_eq!(
+            recommended_selection_for_memory("en", Some(8 * gib), false).model,
+            TranscriptionModelId::ParakeetUnifiedEnglish
+        );
+        assert_eq!(
+            recommended_selection_for_memory(AUTO_LANGUAGE, Some(8 * gib), true).model,
+            TranscriptionModelId::WhisperLargeV3Turbo
+        );
     }
 }

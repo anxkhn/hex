@@ -48,6 +48,13 @@ fn columns(entries: &[Entry], first: Option<TranscriptionModelId>) -> Vec<&Entry
             entries
                 .iter()
                 .find(|entry| entry.supports && entry.in_use() && left_out(entry))
+        })
+        .or_else(|| {
+            entries.iter().find(|entry| {
+                entry.def.id == TranscriptionModelId::AppleSpeech
+                    && entry.supports
+                    && left_out(entry)
+            })
         });
     if let Some(extra) = extra {
         if shown.len() == COLUMNS {

@@ -305,7 +305,7 @@ impl WarmTranscriber {
     pub(crate) fn supports_streaming(&self) -> bool {
         match &self.active {
             Some(Transcriber::Gguf(model)) => model.supports_streaming(),
-            Some(Transcriber::AppleSpeech(_)) => true,
+            Some(Transcriber::AppleSpeech(model)) => model.can_stream(),
             _ => false,
         }
     }

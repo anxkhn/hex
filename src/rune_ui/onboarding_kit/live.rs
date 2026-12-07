@@ -692,10 +692,14 @@ pub(in crate::rune_ui) fn poll(ui: &mut Ui, tx: &mut Tx) -> bool {
     // page even when its own reason is gone, so its actions never vanish.
     live.failed =
         !choice_installed && !preparing && (errored || failure.is_some() || picked_failed);
-    live.progress = (preparing && !choice_installed).then_some(match live.progress {
-        Some((bytes, since)) if bytes == downloaded_bytes => (bytes, since),
-        _ => (downloaded_bytes, now),
-    });
+    let tracks_bytes = model
+        .as_ref()
+        .is_none_or(|model| model.download_bytes().is_some());
+    live.progress =
+        (preparing && !choice_installed && tracks_bytes).then_some(match live.progress {
+            Some((bytes, since)) if bytes == downloaded_bytes => (bytes, since),
+            _ => (downloaded_bytes, now),
+        });
     live.stalled = live
         .progress
         .is_some_and(|(_, since)| now - since >= STALL_AFTER);

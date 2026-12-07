@@ -95,6 +95,15 @@ impl ModelSlot {
     pub(super) fn snapshot(&self) -> HeldState {
         match self {
             Self::Loaded(model) => {
+                #[cfg(target_os = "macos")]
+                if model.model_id()
+                    == Some(crate::transcription::models::TranscriptionModelId::AppleSpeech)
+                {
+                    return HeldState::AppleSpeech {
+                        streams: model.stream_plan().is_some(),
+                        model_streams: model.supports_streaming(),
+                    };
+                }
                 #[cfg(not(target_os = "macos"))]
                 let backend = Some(model.backend().clone());
                 #[cfg(target_os = "macos")]
@@ -160,12 +169,19 @@ pub(super) enum HeldState {
         streams: bool,
         model_streams: bool,
     },
+    /// Apple Speech session held on macOS: streams when Live text is on, and
+    /// skips streaming when Live text is off so whole-clip decoding gets full
+    /// sentence context and lower WER.
+    #[cfg(target_os = "macos")]
+    AppleSpeech { streams: bool, model_streams: bool },
 }
 
 impl HeldState {
     pub(super) fn streams(&self) -> bool {
         match self {
             Self::Loaded { streams, .. } | Self::Parked { streams, .. } => *streams,
+            #[cfg(target_os = "macos")]
+            Self::AppleSpeech { streams, .. } => *streams,
             Self::Empty => false,
         }
     }
@@ -183,6 +199,8 @@ impl HeldState {
             | Self::Loaded {
                 selection: None, ..
             } => false,
+            #[cfg(target_os = "macos")]
+            Self::AppleSpeech { .. } => false,
         }
     }
 
@@ -190,6 +208,8 @@ impl HeldState {
         match self {
             Self::Loaded { selection, .. } => selection.clone(),
             Self::Parked { selection, .. } => Some(selection.clone()),
+            #[cfg(target_os = "macos")]
+            Self::AppleSpeech { .. } => None,
             Self::Empty => None,
         }
     }
@@ -197,14 +217,22 @@ impl HeldState {
     /// Whether a dictation with no live words to show should skip the held
     /// model's stream. Unified English's stream must end in a closing mark to
     /// be trusted, most don't, and the whole clip then runs after the stream's
-    /// own finalize, so decoding the clip once is faster (issue 1933).
+    /// own finalize, so decoding the clip once is faster (issue 1933). Apple
+    /// Speech whole-clip is equally fast (~100 ms) and more accurate than
+    /// incremental streaming, so it also skips streaming without Live text.
     pub(super) fn skips_stream_without_live_text(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if matches!(self, Self::AppleSpeech { .. }) {
+            return true;
+        }
         crate::transcription::requires_closing_mark(self.selection().map(|held| held.model))
     }
 
     pub(super) fn backend(&self) -> Option<SpeechBackend> {
         match self {
             Self::Loaded { backend, .. } => backend.clone(),
+            #[cfg(target_os = "macos")]
+            Self::AppleSpeech { .. } => None,
             Self::Empty | Self::Parked { .. } => None,
         }
     }
@@ -225,6 +253,8 @@ impl HeldState {
                 ..
             }
             | Self::Parked { model_streams, .. } => *model_streams,
+            #[cfg(target_os = "macos")]
+            Self::AppleSpeech { model_streams, .. } => *model_streams,
             Self::Empty
             | Self::Loaded {
                 selection: None, ..

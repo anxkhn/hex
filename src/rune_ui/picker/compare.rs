@@ -226,7 +226,8 @@ pub(super) fn body(ui: &Ui, p: Paint, entries: &[Entry], language: &str) -> El {
                 text(entry.def.name.as_ref())
                     .key("name")
                     .font(p.k.ty.body_medium)
-                    .color(p.text()),
+                    .color(p.text())
+                    .wrap(),
             )
             .child(
                 text(facts::blurb(&entry.def))

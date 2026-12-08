@@ -649,7 +649,7 @@ pub const MODELS: &[ModelDefinition] = &[
     },
     ModelDefinition {
         id: TranscriptionModelId::ParakeetV2Onnx,
-        name: text("Parakeet v2 ONNX (QNN / DirectML)"),
+        name: text("Parakeet v2 ONNX"),
         realtime: "~120x",
         word_error_rate: Some(2.60),
         streams: false,
@@ -660,7 +660,7 @@ pub const MODELS: &[ModelDefinition] = &[
     },
     ModelDefinition {
         id: TranscriptionModelId::ParakeetV3Onnx,
-        name: text("Parakeet v3 ONNX (QNN / DirectML)"),
+        name: text("Parakeet v3 ONNX"),
         realtime: "~110x",
         word_error_rate: Some(2.90),
         streams: false,

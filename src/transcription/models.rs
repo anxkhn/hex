@@ -50,6 +50,8 @@ pub enum TranscriptionModelId {
     NbWhisperMedium,
     KbWhisperMedium,
     GraniteSpeech5,
+    ParakeetV2Onnx,
+    ParakeetV3Onnx,
     AppleSpeech,
     Custom(CustomModelId),
 }
@@ -91,6 +93,8 @@ impl TranscriptionModelId {
             Self::NbWhisperMedium => "nb_whisper_medium",
             Self::KbWhisperMedium => "kb_whisper_medium",
             Self::GraniteSpeech5 => "granite_speech_5",
+            Self::ParakeetV2Onnx => "parakeet_v2_onnx",
+            Self::ParakeetV3Onnx => "parakeet_v3_onnx",
             Self::AppleSpeech => "apple_speech",
             Self::Custom(id) => id.as_str(),
         }
@@ -134,6 +138,8 @@ impl FromStr for TranscriptionModelId {
             "nb_whisper_medium" => Ok(Self::NbWhisperMedium),
             "kb_whisper_medium" => Ok(Self::KbWhisperMedium),
             "granite_speech_5" => Ok(Self::GraniteSpeech5),
+            "parakeet_v2_onnx" => Ok(Self::ParakeetV2Onnx),
+            "parakeet_v3_onnx" => Ok(Self::ParakeetV3Onnx),
             "apple_speech" => Ok(Self::AppleSpeech),
             _ => CustomModelId::parse(value)
                 .map(Self::Custom)
@@ -462,19 +468,24 @@ pub fn max_audio_chunk_samples(architecture: &str, max_audio_ms: i64) -> Option<
 }
 
 pub fn model_path(model: &ModelDefinition) -> Result<PathBuf> {
-    let ModelRuntime::Gguf(artifact) = &model.runtime else {
-        bail!("{} is managed by macOS and has no model path", model.name);
-    };
-    let managed = models_dir()?.join(artifact.local_name());
-    // A catalog model another app downloaded (one already in use, or an
-    // exact match the last scan found), used where it is.
-    if !model.id.is_custom()
-        && !managed.exists()
-        && let Some(found) = super::found_models::catalog_candidate(model)
-    {
-        return Ok(found);
+    match &model.runtime {
+        ModelRuntime::Gguf(artifact) => {
+            let managed = models_dir()?.join(artifact.local_name());
+            // A catalog model another app downloaded (one already in use, or an
+            // exact match the last scan found), used where it is.
+            if !model.id.is_custom()
+                && !managed.exists()
+                && let Some(found) = super::found_models::catalog_candidate(model)
+            {
+                return Ok(found);
+            }
+            Ok(managed)
+        }
+        ModelRuntime::Onnx(artifact) => Ok(models_dir()?.join(artifact.folder)),
+        ModelRuntime::AppleSpeech => {
+            bail!("{} is managed by macOS and has no model path", model.name);
+        }
     }
-    Ok(managed)
 }
 
 /// Whether `model` runs from a file another app downloaded (Delete forgets it).
@@ -495,6 +506,12 @@ pub fn is_installed(model: &ModelDefinition, language: &str) -> bool {
         ModelRuntime::Gguf(artifact) => model_path(model)
             .and_then(|path| Ok(fs::metadata(path)?.len() == artifact.bytes))
             .unwrap_or(false),
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        ModelRuntime::Onnx(_) => model_path(model)
+            .and_then(|dir| super::onnx_session::parakeet::ParakeetOnnxFiles::resolve(&dir))
+            .is_ok(),
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        ModelRuntime::Onnx(_) => false,
         #[cfg(target_os = "macos")]
         ModelRuntime::AppleSpeech => crate::apple_speech::AppleSpeech::is_ready(language),
         #[cfg(not(target_os = "macos"))]
@@ -555,6 +572,20 @@ fn verify_installed_at(path: &Path, model: &ModelDefinition, canceled: &AtomicBo
 pub fn remove_installed(model: &ModelDefinition) -> Result<()> {
     if let TranscriptionModelId::Custom(id) = model.id {
         return super::custom_models::remove(id);
+    }
+    if model.runtime.is_onnx() {
+        let dir = model_path(model)?;
+        if dir.is_dir() {
+            fs::remove_dir_all(&dir)
+                .wrap_err_with(|| format!("failed to remove {}", dir.display()))?;
+        }
+        if let Ok(models) = models_dir() {
+            let cache = models.join("qnn-cache");
+            if cache.is_dir() {
+                let _ = fs::remove_dir_all(&cache);
+            }
+        }
+        return Ok(());
     }
     if !model.runtime.is_gguf() {
         bail!("{} is managed by macOS and cannot be deleted", model.name);
@@ -717,6 +748,15 @@ pub fn download_with_stage_progress(
     stage: &AtomicU8,
 ) -> Result<PathBuf> {
     let ModelRuntime::Gguf(artifact) = &model.runtime else {
+        if let ModelRuntime::Onnx(artifact) = &model.runtime {
+            let dir = model_path(model)?;
+            bail!(
+                "{} is a local ONNX model: place nemo128.onnx, encoder-model[.int8].onnx, decoder_joint-model[.int8].onnx, and vocab.txt in {} ({})",
+                model.name,
+                dir.display(),
+                artifact.folder
+            );
+        }
         bail!("{} is installed and managed by macOS", model.name);
     };
     // An import has nothing to download: Hex checks its own copy. A catalog
@@ -1378,7 +1418,7 @@ mod tests {
             .iter()
             .filter_map(|model| match &model.runtime {
                 ModelRuntime::Gguf(artifact) => Some(artifact.as_ref()),
-                ModelRuntime::AppleSpeech => None,
+                ModelRuntime::Onnx(_) | ModelRuntime::AppleSpeech => None,
             })
             .chain([&SPEECH_DETECTOR_ARTIFACT]);
         for artifact in artifacts {
@@ -1417,7 +1457,7 @@ mod tests {
             .iter()
             .filter_map(|model| match &model.runtime {
                 ModelRuntime::Gguf(artifact) => Some(artifact.as_ref()),
-                ModelRuntime::AppleSpeech => None,
+                ModelRuntime::Onnx(_) | ModelRuntime::AppleSpeech => None,
             })
             .chain([&SPEECH_DETECTOR_ARTIFACT]);
         for artifact in artifacts {
@@ -1445,7 +1485,9 @@ mod tests {
             .filter(|model| model.streams)
             .map(|model| match &model.runtime {
                 ModelRuntime::Gguf(artifact) => artifact.variant.to_string(),
-                ModelRuntime::AppleSpeech => panic!("a streaming model has a GGUF artifact"),
+                ModelRuntime::Onnx(_) | ModelRuntime::AppleSpeech => {
+                    panic!("a streaming model has a GGUF artifact")
+                }
             })
             .collect::<Vec<_>>();
         assert_eq!(

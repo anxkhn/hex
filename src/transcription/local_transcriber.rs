@@ -17,8 +17,13 @@ use crate::transcription::{pad_gguf_samples, requires_closing_mark, trailing_sil
 /// A word or segment's start and end (ms from the clip's start) and text.
 pub type TimedSpan = (i64, i64, String);
 
+enum LocalSession {
+    Gguf(Box<OfflineGgufSession>),
+    Onnx(Box<crate::transcription::onnx_session::OnnxSession>),
+}
+
 pub struct LocalTranscriber {
-    session: OfflineGgufSession,
+    session: LocalSession,
     selection: TranscriptionSelection,
     options: RunOptions,
     device_label: String,
@@ -65,7 +70,13 @@ static DEVICE: AtomicU8 = AtomicU8::new(0);
 static DEVICE_SET: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn set_device(device: TranscriptionDevice) {
-    DEVICE.store(device as u8, Ordering::Relaxed);
+    let encoded = match device {
+        TranscriptionDevice::Auto => 0,
+        TranscriptionDevice::Gpu => 1,
+        TranscriptionDevice::Cpu => 2,
+        TranscriptionDevice::Npu => 3,
+    };
+    DEVICE.store(encoded, Ordering::Relaxed);
     DEVICE_SET.store(true, Ordering::Relaxed);
 }
 
@@ -84,6 +95,7 @@ pub(crate) fn device() -> TranscriptionDevice {
     match DEVICE.load(Ordering::Relaxed) {
         1 => TranscriptionDevice::Gpu,
         2 => TranscriptionDevice::Cpu,
+        3 => TranscriptionDevice::Npu,
         _ => TranscriptionDevice::Auto,
     }
 }
@@ -312,7 +324,7 @@ pub(crate) fn retry_gpu_start() {
 
 pub fn devices() -> Result<Vec<String>> {
     init_backends()?;
-    Ok(transcribe_cpp::devices()
+    let mut lines: Vec<String> = transcribe_cpp::devices()
         .into_iter()
         .map(|device| {
             format!(
@@ -329,7 +341,9 @@ pub fn devices() -> Result<Vec<String>> {
                 }
             )
         })
-        .collect())
+        .collect();
+    lines.extend(crate::transcription::onnx_session::onnx_device_lines());
+    Ok(lines)
 }
 
 /// Initializes transcribe.cpp's backends, which creates its Vulkan instance,
@@ -407,17 +421,28 @@ impl LocalTranscriber {
         canceled: &AtomicBool,
     ) -> Result<Self> {
         let loaded = Self::load_where(selection, canceled)?;
-        gpu_health::set_auto_on_cpu(
-            loaded.preference == TranscriptionDevice::Auto && loaded.gpu.is_none(),
-        );
+        let accelerated = loaded.gpu.is_some()
+            || matches!(
+                &loaded.session,
+                LocalSession::Onnx(onnx) if onnx.is_accelerated()
+            );
+        gpu_health::set_auto_on_cpu(loaded.preference == TranscriptionDevice::Auto && !accelerated);
         Ok(loaded)
     }
 
     fn load_where(selection: &TranscriptionSelection, canceled: &AtomicBool) -> Result<Self> {
         check_canceled(canceled)?;
-        let backend = init_backends()?;
         let preference = device();
-        if backend == Backend::Cpu || preference == TranscriptionDevice::Cpu {
+        if validate(selection)?.runtime.is_onnx() {
+            return Self::load_onnx(selection, preference, canceled);
+        }
+        let backend = init_backends()?;
+        if backend == Backend::Cpu
+            || matches!(
+                preference,
+                TranscriptionDevice::Cpu | TranscriptionDevice::Npu
+            )
+        {
             return Self::load_on(selection, Backend::Cpu, None, preference, canceled);
         }
         let gpus = gpu_health::gpus();
@@ -482,6 +507,30 @@ impl LocalTranscriber {
         }
     }
 
+    fn load_onnx(
+        selection: &TranscriptionSelection,
+        preference: TranscriptionDevice,
+        canceled: &AtomicBool,
+    ) -> Result<Self> {
+        check_canceled(canceled)?;
+        let path = model_path(&*validate(selection)?)?;
+        let onnx = crate::transcription::onnx_session::OnnxSession::load(&path, preference)?;
+        Ok(Self {
+            device_label: onnx.device_label().to_owned(),
+            backend: onnx.backend(),
+            session: LocalSession::Onnx(Box::new(onnx)),
+            selection: selection.clone(),
+            options: RunOptions::default(),
+            max_audio_samples: None,
+            finest_timestamps: TimestampKind::Word,
+            gpu: None,
+            preference,
+            warm_ms: 0,
+            gpu_full: false,
+            out_of_memory: None,
+        })
+    }
+
     fn load_on(
         selection: &TranscriptionSelection,
         backend: Backend,
@@ -544,7 +593,7 @@ impl LocalTranscriber {
             variant,
             "loaded local transcription model"
         );
-        let session = OfflineGgufSession::new(model)?;
+        let session = LocalSession::Gguf(Box::new(OfflineGgufSession::new(model)?));
         let mut transcriber = Self {
             session,
             selection: selection.clone(),
@@ -577,9 +626,9 @@ impl LocalTranscriber {
             "prewarmed local transcription model"
         );
         check_canceled(canceled)?;
-        transcriber
-            .session
-            .probe_stream(&transcriber.options, &path);
+        if let LocalSession::Gguf(session) = &mut transcriber.session {
+            session.probe_stream(&transcriber.options, &path);
+        }
         check_canceled(canceled)?;
         // Warm now, so this times the device rather than its first run's
         // shader compiles.
@@ -600,11 +649,12 @@ impl LocalTranscriber {
 
     /// [`Self::warm_on_silence`] with `samples` of silence.
     fn warm_on_silence_for(&mut self, samples: usize) -> Result<()> {
-        let run = |this: &mut Self| {
-            this.session
+        let run = |this: &mut Self| match &mut this.session {
+            LocalSession::Gguf(session) => session
                 .warm(&vec![0.0; samples], &this.options)
                 .map(drop)
-                .wrap_err("transcription failed")
+                .wrap_err("transcription failed"),
+            LocalSession::Onnx(_) => Ok(()),
         };
         let result = match run(self) {
             // A GPU that fails mid-run reloads on the CPU, as a transcript
@@ -625,18 +675,20 @@ impl LocalTranscriber {
     }
 
     pub(crate) fn stream_options(&self) -> Option<&transcribe_cpp::StreamOptions> {
-        self.session.stream_options()
+        match &self.session {
+            LocalSession::Gguf(s) => s.stream_options(),
+            LocalSession::Onnx(_) => None,
+        }
     }
 
-    /// Whether this model's family can stream on some device.
     pub(crate) fn supports_streaming(&self) -> bool {
-        self.session.supports_streaming()
+        matches!(&self.session, LocalSession::Gguf(s) if s.supports_streaming())
     }
 
-    /// Re-probes the live stream when Labs › Faster live text or an env
-    /// override changed, so the next capture streams with it.
     pub(crate) fn refresh_stream(&mut self) {
-        self.session.refresh_stream(&self.options);
+        if let LocalSession::Gguf(s) = &mut self.session {
+            s.refresh_stream(&self.options);
+        }
     }
 
     /// Silence a live stream of this model hears before it finalizes, the
@@ -655,7 +707,11 @@ impl LocalTranscriber {
     /// Whether this model streams with Parakeet's buffered chunk menus, whose
     /// first-word timestamp lags its audio.
     pub(crate) fn streams_buffered_parakeet(&mut self) -> bool {
-        self.session.streams_buffered_parakeet()
+        if let LocalSession::Gguf(s) = &mut self.session {
+            s.streams_buffered_parakeet()
+        } else {
+            false
+        }
     }
 
     /// The model this transcriber was loaded for.
@@ -669,8 +725,14 @@ impl LocalTranscriber {
         cancel: &transcribe_cpp::CancelToken,
         drive: impl FnOnce(&mut transcribe_cpp::Stream<'_>) -> R,
     ) -> transcribe_cpp::Result<R> {
-        self.session
-            .with_stream(&self.options, stream_options, cancel, drive)
+        match &mut self.session {
+            LocalSession::Gguf(session) => {
+                session.with_stream(&self.options, stream_options, cancel, drive)
+            }
+            LocalSession::Onnx(_) => Err(transcribe_cpp::Error::Backend(
+                "ONNX session does not use transcribe.cpp streaming".into(),
+            )),
+        }
     }
 
     /// The selection this model was loaded for, so the transcription engine
@@ -692,8 +754,10 @@ impl LocalTranscriber {
     /// Brings an idle model's weights back before audio arrives, as loading
     /// does; a model that ran recently is already warm.
     pub(crate) fn prewarm(&mut self) -> Result<()> {
-        if self.session.ran_recently() {
-            return Ok(());
+        match &self.session {
+            LocalSession::Gguf(session) if session.ran_recently() => return Ok(()),
+            LocalSession::Onnx(_) => return Ok(()),
+            LocalSession::Gguf(_) => {}
         }
         self.warm_on_silence()
             .wrap_err("could not prewarm transcription model")
@@ -713,19 +777,24 @@ impl LocalTranscriber {
         &mut self,
         mut samples: Vec<f32>,
     ) -> Result<crate::transcription::transcript::Transcript> {
+        if matches!(self.session, LocalSession::Onnx(_)) {
+            return self.run_onnx(|onnx| onnx.transcribe_timed(&samples));
+        }
         pad_gguf_samples(&mut samples, Some(self.model_id()));
         let options = RunOptions {
             timestamps: self.finest_timestamps,
             ..self.options.clone()
         };
-        match self
-            .session
-            .transcribe_chunked_timed(&samples, &options, self.max_audio_samples)
-        {
+        let run = |this: &mut Self| match &mut this.session {
+            LocalSession::Gguf(session) => {
+                session.transcribe_chunked_timed(&samples, &options, this.max_audio_samples)
+            }
+            LocalSession::Onnx(onnx) => onnx.transcribe_timed(&samples),
+        };
+        match run(self) {
             Err(error) if self.gpu_failed(&error) => {
                 self.recover_on_cpu(&error)?;
-                self.session
-                    .transcribe_chunked_timed(&samples, &options, self.max_audio_samples)
+                run(self)
             }
             result => result,
         }
@@ -919,6 +988,9 @@ impl LocalTranscriber {
         &mut self,
         samples: &[f32],
     ) -> Result<crate::transcription::transcript::Transcript> {
+        if let LocalSession::Onnx(onnx) = &mut self.session {
+            return onnx.transcribe_timed(samples);
+        }
         use crate::transcription::gguf_session::{chunk_ranges, sample_offset_ms};
         use crate::transcription::transcript::TranscriptSegment;
         const CHUNK: usize = 30 * 16_000;
@@ -946,10 +1018,12 @@ impl LocalTranscriber {
             if crate::transcription::speech_detector::holds_no_speech(piece) {
                 continue;
             }
-            let transcript = self
-                .session
-                .run(piece, &options)
-                .wrap_err("transcription failed")?;
+            let transcript = match &mut self.session {
+                LocalSession::Gguf(session) => session
+                    .run(piece, &options)
+                    .wrap_err("transcription failed")?,
+                LocalSession::Onnx(_) => unreachable!("handled above"),
+            };
             let text = transcript.text.trim();
             if !text.is_empty() {
                 texts.push(text.to_owned());
@@ -971,10 +1045,28 @@ impl LocalTranscriber {
         Ok(timed)
     }
 
+    fn run_onnx<R>(
+        &mut self,
+        f: impl FnMut(&mut crate::transcription::onnx_session::OnnxSession) -> Result<R>,
+    ) -> Result<R> {
+        let LocalSession::Onnx(onnx) = &mut self.session else {
+            unreachable!()
+        };
+        let out = onnx.run_with_cpu_fallback(f);
+        self.backend = onnx.backend();
+        self.device_label = onnx.device_label().to_owned();
+        out
+    }
+
     pub fn transcribe(&mut self, samples: &[f32]) -> Result<String> {
-        let run = |this: &mut Self| {
-            this.session
-                .transcribe_chunked(samples, &this.options, this.max_audio_samples)
+        if matches!(self.session, LocalSession::Onnx(_)) {
+            return self.run_onnx(|onnx| onnx.transcribe(samples));
+        }
+        let run = |this: &mut Self| match &mut this.session {
+            LocalSession::Gguf(session) => {
+                session.transcribe_chunked(samples, &this.options, this.max_audio_samples)
+            }
+            LocalSession::Onnx(_) => unreachable!(),
         };
         match run(self) {
             Err(error) if self.gpu_failed(&error) => {

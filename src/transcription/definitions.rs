@@ -84,6 +84,9 @@ pub enum VocabularyUse {
 pub enum ModelRuntime {
     /// A GGUF file: the catalog's pinned artifact, or an import's own.
     Gguf(Cow<'static, GgufArtifact>),
+    /// A multi-file ONNX model directory run through ONNX Runtime (QNN NPU /
+    /// DirectML GPU / CPU).
+    Onnx(Cow<'static, OnnxArtifact>),
     AppleSpeech,
 }
 
@@ -91,7 +94,35 @@ impl ModelRuntime {
     pub fn is_gguf(&self) -> bool {
         matches!(self, Self::Gguf(_))
     }
+
+    pub fn is_onnx(&self) -> bool {
+        matches!(self, Self::Onnx(_))
+    }
 }
+
+#[derive(Clone)]
+pub struct OnnxArtifact {
+    /// Folder name under `models_dir()`, e.g. `"parakeet-tdt-0.6b-v2-int8"`.
+    pub folder: &'static str,
+    /// Approximate size on disk in bytes for Settings display.
+    pub bytes: u64,
+    pub architecture: &'static str,
+    pub variant: &'static str,
+}
+
+const PARAKEET_V2_ONNX_ARTIFACT: OnnxArtifact = OnnxArtifact {
+    folder: "parakeet-tdt-0.6b-v2-int8",
+    bytes: 660_000_000,
+    architecture: "parakeet",
+    variant: "int8-onnx",
+};
+
+const PARAKEET_V3_ONNX_ARTIFACT: OnnxArtifact = OnnxArtifact {
+    folder: "parakeet-tdt-0.6b-v3-int8",
+    bytes: 670_000_000,
+    architecture: "parakeet",
+    variant: "int8-onnx",
+};
 
 #[derive(Clone)]
 pub struct GgufArtifact {
@@ -145,6 +176,7 @@ impl ModelDefinition {
     pub(crate) fn available_where(&self, k_quants: bool, parakeet_ultra: bool) -> bool {
         match (&self.runtime, self.id) {
             (ModelRuntime::AppleSpeech, _) => false,
+            (ModelRuntime::Onnx(_), _) => cfg!(any(target_os = "windows", target_os = "linux")),
             (ModelRuntime::Gguf(_), TranscriptionModelId::Custom(id)) => {
                 super::custom_models::usable(id)
                     && (!super::custom_models::uses_k_quants(id) || k_quants)
@@ -246,6 +278,10 @@ impl ModelDefinition {
                 format!("{:.1} GB", artifact.bytes as f64 / 1_000_000_000.0)
             }
             ModelRuntime::Gguf(artifact) => format!("{} MB", artifact.bytes / 1_000_000),
+            ModelRuntime::Onnx(artifact) if artifact.bytes >= 1_000_000_000 => {
+                format!("{:.1} GB", artifact.bytes as f64 / 1_000_000_000.0)
+            }
+            ModelRuntime::Onnx(artifact) => format!("{} MB", artifact.bytes / 1_000_000),
         }
     }
 
@@ -257,7 +293,7 @@ impl ModelDefinition {
             ModelRuntime::Gguf(artifact) => {
                 super::readiness::vocabulary_use_for_architecture(artifact.architecture)
             }
-            ModelRuntime::AppleSpeech => VocabularyUse::None,
+            ModelRuntime::Onnx(_) | ModelRuntime::AppleSpeech => VocabularyUse::None,
         }
     }
 
@@ -282,6 +318,7 @@ impl ModelDefinition {
     pub fn download_bytes(&self) -> Option<u64> {
         match &self.runtime {
             ModelRuntime::Gguf(artifact) => Some(artifact.bytes),
+            ModelRuntime::Onnx(artifact) => Some(artifact.bytes),
             ModelRuntime::AppleSpeech => None,
         }
     }
@@ -301,6 +338,10 @@ const fn languages(value: &'static [&'static str]) -> Cow<'static, [&'static str
 
 const fn gguf(artifact: &'static GgufArtifact) -> ModelRuntime {
     ModelRuntime::Gguf(Cow::Borrowed(artifact))
+}
+
+const fn onnx(artifact: &'static OnnxArtifact) -> ModelRuntime {
+    ModelRuntime::Onnx(Cow::Borrowed(artifact))
 }
 
 pub const MODELS: &[ModelDefinition] = &[
@@ -603,6 +644,28 @@ pub const MODELS: &[ModelDefinition] = &[
         // A CTC head with no language input: it transcribes whichever of
         // its seven languages it hears, so it is offered under Auto even
         // though its pinned file leaves stt.capability.lang_detect off.
+        accepts_language_hint: false,
+        supports_language_detection: true,
+    },
+    ModelDefinition {
+        id: TranscriptionModelId::ParakeetV2Onnx,
+        name: text("Parakeet v2 ONNX (QNN / DirectML)"),
+        realtime: "~120x",
+        word_error_rate: Some(2.60),
+        streams: false,
+        runtime: onnx(&PARAKEET_V2_ONNX_ARTIFACT),
+        languages: languages(&["en"]),
+        accepts_language_hint: false,
+        supports_language_detection: false,
+    },
+    ModelDefinition {
+        id: TranscriptionModelId::ParakeetV3Onnx,
+        name: text("Parakeet v3 ONNX (QNN / DirectML)"),
+        realtime: "~110x",
+        word_error_rate: Some(2.90),
+        streams: false,
+        runtime: onnx(&PARAKEET_V3_ONNX_ARTIFACT),
+        languages: languages(PARAKEET_V3_LANGUAGES),
         accepts_language_hint: false,
         supports_language_detection: true,
     },

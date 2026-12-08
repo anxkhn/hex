@@ -203,7 +203,17 @@ fn prepare_selection(
     };
     (|| -> color_eyre::Result<()> {
         let model = crate::transcription::models::validate(selection)?;
-        if model.runtime.is_gguf() {
+        if model.runtime.is_onnx() {
+            if !crate::transcription::models::is_installed(&model, &selection.language) {
+                let dir = crate::transcription::models::model_path(&model)?;
+                color_eyre::eyre::bail!(
+                    "{} is not installed yet: place the ONNX model files in {}",
+                    model.name,
+                    dir.display()
+                );
+            }
+            progress.store(model.download_bytes().unwrap_or(0), Ordering::Relaxed);
+        } else if model.runtime.is_gguf() {
             if installed_only {
                 ModelPreparationStage::Verifying.store(stage);
                 crate::transcription::models::verify_installed(&model, canceled)?;

@@ -1296,6 +1296,15 @@ impl Worker {
                     Err(RecvTimeoutError::Disconnected) => return None,
                 }
             };
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            let after = crate::transcription::onnx_session::qnn_idle_unload_floor(
+                self.held
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .backend()
+                    .as_ref(),
+                after,
+            );
             let idle = self.idle_since.elapsed();
             let wait = after
                 .saturating_sub(idle)

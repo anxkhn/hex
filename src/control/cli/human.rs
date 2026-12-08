@@ -436,8 +436,10 @@ fn backend_name(kind: &str) -> String {
     match kind {
         "cpu" => "CPU".into(),
         "cuda" => "CUDA".into(),
+        "directml" => "DirectML (GPU)".into(),
         "gpu" => "GPU".into(),
         "metal" => "Metal".into(),
+        "qnn" => "QNN (NPU)".into(),
         "rocm" => "ROCm".into(),
         "vulkan" => "Vulkan".into(),
         other => {

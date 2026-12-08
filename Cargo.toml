@@ -179,6 +179,13 @@ rune-theme-opencode = { git = "https://github.com/anomalyco/rune.git", rev = "ba
 # The welcome hero's own GPU pass (`rune_ui::hero`); Rune's version.
 wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "metal", "wgsl"] }
 
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+ndarray = "0.17.2"
+# Dynamic ONNX Runtime loader so Windows ARM64 (and Linux) can bind QNN (Hexagon
+# NPU) and DirectML (Adreno GPU) without conflicting with `+crt-static` or
+# requiring prebuilt QNN static libs from `ort-sys`.
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "ndarray", "load-dynamic", "api-24"] }
+
 [target.'cfg(target_os = "windows")'.dependencies]
 arboard = { version = "3.6.1", default-features = false, features = ["image-data"] }
 # The Schannel connector `net::tls12` builds; the same crate and version ureq

@@ -1174,8 +1174,8 @@ pub(super) const KEYS: &[Key] = &[
     ),
     key(
         "transcription_device",
-        Kind::Choice(&["auto", "gpu", "cpu"]),
-        "Where the speech model runs: auto (a GPU unless it failed before), gpu, or cpu (Linux and Windows)",
+        Kind::Choice(&["auto", "npu", "gpu", "cpu"]),
+        "Where the speech model runs: auto (NPU or GPU unless it failed before), npu, gpu, or cpu (Linux and Windows)",
     ),
     key(
         "indicator_position",

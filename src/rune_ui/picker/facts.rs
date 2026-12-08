@@ -203,7 +203,7 @@ pub(super) fn reads_vocabulary(ui: &Ui, def: &ModelDefinition) -> bool {
 pub(super) fn size_text(def: &ModelDefinition) -> String {
     match def.runtime {
         ModelRuntime::AppleSpeech => tr("Managed by macOS").into(),
-        ModelRuntime::Gguf(_) => def.size_label(),
+        ModelRuntime::Gguf(_) | ModelRuntime::Onnx(_) => def.size_label(),
     }
 }
 
@@ -223,8 +223,10 @@ pub(super) fn blurb(def: &ModelDefinition) -> &'static str {
         M::CohereTranscribe2 => tr("Cohere 2.0 in 14 languages, with auto-detect and word timing"),
         M::CohereTranscribe2Nano => tr("Smaller, faster Cohere 2.0 in 14 languages"),
         M::WhisperLargeV3Turbo => tr("Almost any language, and it reads your vocabulary"),
-        M::ParakeetV2 => tr("The English model before Parakeet Unified"),
-        M::ParakeetV3 => tr("25 European languages, and it hears which one you speak"),
+        M::ParakeetV2 | M::ParakeetV2Onnx => tr("The English model before Parakeet Unified"),
+        M::ParakeetV3 | M::ParakeetV3Onnx => {
+            tr("25 European languages, and it hears which one you speak")
+        }
         M::Orukeet => tr("A Parakeet v3 fine-tune, a bit more accurate in 20 of its 25 languages"),
         M::FluidSpeechPro => tr("A Parakeet v3 retrain with fewer wrong words in its 25 languages"),
         M::ParakeetUltra => tr("Parakeet v3, retrained for fewer wrong words"),

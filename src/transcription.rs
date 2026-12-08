@@ -27,6 +27,8 @@ pub(crate) mod local_transcriber;
 pub(crate) mod model_benchmarks;
 pub(crate) mod model_details;
 pub(crate) mod models;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(crate) mod onnx_session;
 pub(crate) mod other_model;
 pub(crate) mod pause_segmenter;
 pub(crate) mod pieces;
@@ -104,6 +106,11 @@ impl Transcriber {
             ModelRuntime::Gguf(_) => Parakeet::load_selection(selection)
                 .map(Box::new)
                 .map(Self::Gguf),
+            ModelRuntime::Onnx(_) => {
+                color_eyre::eyre::bail!(
+                    "ONNX QNN/DirectML models are supported on Windows and Linux"
+                )
+            }
             ModelRuntime::AppleSpeech => AppleSpeech::load(selection).map(Self::AppleSpeech),
         }
     }

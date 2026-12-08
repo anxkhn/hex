@@ -1188,15 +1188,17 @@ fn speech_engine_row(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> CardRow {
         p,
         "speech-engine",
         tr("Speech engine"),
-        vec![tr("Auto"), tr("GPU"), tr("CPU")],
+        vec![tr("Auto"), tr("NPU"), tr("GPU"), tr("CPU")],
         match device {
             TranscriptionDevice::Auto => 0,
-            TranscriptionDevice::Gpu => 1,
-            TranscriptionDevice::Cpu => 2,
+            TranscriptionDevice::Npu => 1,
+            TranscriptionDevice::Gpu => 2,
+            TranscriptionDevice::Cpu => 3,
         },
         |ui, index| {
             let device = [
                 TranscriptionDevice::Auto,
+                TranscriptionDevice::Npu,
                 TranscriptionDevice::Gpu,
                 TranscriptionDevice::Cpu,
             ][index];
@@ -1260,7 +1262,12 @@ fn speech_engine_row(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> CardRow {
             &[("device", failure.device.as_str())],
         )
     });
-    let note = vulkan_note
+    let qnn_precompile_note = (ui.live()
+        && device == TranscriptionDevice::Auto
+        && crate::transcription::onnx_session::is_qnn_precompiling())
+    .then(|| tr("Optimizing for NPU...").to_owned());
+    let note = qnn_precompile_note
+        .or(vulkan_note)
         .or(restart_note)
         .or(crash_note)
         .or(out_of_memory_note)

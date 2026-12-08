@@ -43,6 +43,7 @@ mod meetings;
 mod menu;
 mod middle_mouse;
 mod model_switch;
+mod npu;
 pub(crate) mod numbers;
 mod onboarding;
 mod portuguese;
@@ -467,6 +468,7 @@ pub(super) fn all_translations() -> impl Iterator<Item = &'static (&'static str,
         .chain(voice_remote::TRANSLATIONS)
         .chain(window_refresh::TRANSLATIONS)
         .chain(horizon_typing::TRANSLATIONS)
+        .chain(npu::TRANSLATIONS)
 }
 
 #[cfg(test)]

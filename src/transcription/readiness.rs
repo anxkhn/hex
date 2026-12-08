@@ -113,7 +113,7 @@ pub fn catalog_models(language: &str) -> Vec<CatalogModelInfo> {
         .filter(|model| model.available())
         .map(|model| {
             let status = readiness(&model, language);
-            let managed = !model.runtime.is_gguf();
+            let managed = matches!(model.runtime, super::models::ModelRuntime::AppleSpeech);
             CatalogModelInfo {
                 id: model.id,
                 id_str: model.id.as_str().to_string(),

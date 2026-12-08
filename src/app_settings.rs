@@ -172,13 +172,14 @@ pub fn env_hex_experimental_mic() -> bool {
 pub enum TranscriptionDevice {
     #[default]
     Auto,
+    Npu,
     Gpu,
     Cpu,
 }
 
 #[cfg(test)]
 impl TranscriptionDevice {
-    pub const ALL: [Self; 3] = [Self::Auto, Self::Gpu, Self::Cpu];
+    pub const ALL: [Self; 4] = [Self::Auto, Self::Npu, Self::Gpu, Self::Cpu];
 }
 
 /// Where the recording HUD appears while dictating.
@@ -583,7 +584,8 @@ impl KeyboardModelChoice {
         }
         let model = crate::transcription::models::validate(&selection)?;
         match model.runtime {
-            crate::transcription::models::ModelRuntime::Gguf(_) => Ok(()),
+            crate::transcription::models::ModelRuntime::Gguf(_)
+            | crate::transcription::models::ModelRuntime::Onnx(_) => Ok(()),
             crate::transcription::models::ModelRuntime::AppleSpeech => {
                 Err(eyre!("{} can't be switched to by input source", model.name))
             }

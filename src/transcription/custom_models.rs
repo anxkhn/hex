@@ -459,6 +459,7 @@ pub fn imported() -> Vec<Imported> {
             definition: ModelRef::Custom(Arc::clone(&entry.definition)),
             architecture: match &entry.definition.runtime {
                 ModelRuntime::Gguf(artifact) => artifact.architecture,
+                ModelRuntime::Onnx(artifact) => artifact.architecture,
                 ModelRuntime::AppleSpeech => "",
             },
             sha256: entry.manifest.sha256.clone(),
